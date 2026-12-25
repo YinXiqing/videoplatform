@@ -16,6 +16,8 @@ backend/.venv/
 backend/.env
 .env
 .env.*
+# 模板文件应入库（不含密钥）
+!.env.example
 
 # 日志
 *.log
