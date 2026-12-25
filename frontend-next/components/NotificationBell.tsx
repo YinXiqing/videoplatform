@@ -7,6 +7,7 @@ import api from "@/lib/api";
 export default function NotificationBell() {
 	const { user, isAdmin } = useAuth();
 	const [count, setCount] = useState(0);
+	const [open, setOpen] = useState(false);
 
 	useEffect(() => {
 		if (!user) return;
@@ -29,7 +30,11 @@ export default function NotificationBell() {
 
 	return (
 		<div className="relative group">
-			<button className="relative p-2 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors">
+			<button
+				type="button"
+				onClick={() => setOpen((v) => !v)}
+				className="relative p-2 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors"
+			>
 				<svg
 					className="w-6 h-6"
 					fill="none"
@@ -49,7 +54,9 @@ export default function NotificationBell() {
 					</span>
 				)}
 			</button>
-			<div className="absolute right-0 top-8 w-64 bg-white dark:bg-[#2a2a2a] rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 py-1 text-sm invisible group-hover:visible opacity-0 group-hover:opacity-100 transition-all duration-150 z-50">
+			<div
+				className={`absolute right-0 top-8 w-64 bg-white dark:bg-[#2a2a2a] rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 py-1 text-sm transition-all duration-150 z-50 ${open ? "visible opacity-100" : "invisible opacity-0 group-hover:visible group-hover:opacity-100"}`}
+			>
 				<div className="px-4 py-2 border-b border-gray-100 dark:border-gray-700">
 					<p className="font-medium text-gray-900 dark:text-gray-100">
 						{isAdmin() ? "待审核视频" : "审核未通过"}

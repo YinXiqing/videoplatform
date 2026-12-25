@@ -1,6 +1,6 @@
 "use client";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
 import VideoCard from "@/components/VideoCard";
 import api from "@/lib/api";
 import type { Video } from "@/types";
@@ -21,26 +21,44 @@ interface VideoListProps {
 	initialVideos: Video[];
 	initialTags: string[];
 	initialHasMore: boolean;
+	category?: string;
 }
 
 export default function VideoList({
 	initialVideos,
 	initialTags,
 	initialHasMore,
+	category = "",
 }: VideoListProps) {
 	const [videos, setVideos] = useState<Video[]>(initialVideos);
-	const [allTags, setAllTags] = useState<string[]>(initialTags);
+	const [_allTags, setAllTags] = useState<string[]>(initialTags);
 	const searchParams = useSearchParams();
 	const router = useRouter();
+	const pathname = usePathname();
 	const activeTag = searchParams.get("tag") || "";
 	const sortBy = searchParams.get("sort") || "newest";
 	const [page, setPage] = useState(1);
 	const [hasMore, setHasMore] = useState(initialHasMore);
 	const [loadingMore, setLoadingMore] = useState(false);
+	const [loadError, setLoadError] = useState(false);
 	const [showBackTop, setShowBackTop] = useState(false);
 	const sentinelRef = useRef<HTMLDivElement>(null);
-	const stateRef = useRef({ page, activeTag, sortBy, hasMore, loadingMore });
-	stateRef.current = { page, activeTag, sortBy, hasMore, loadingMore };
+	const stateRef = useRef({
+		page,
+		activeTag,
+		sortBy,
+		category,
+		hasMore,
+		loadingMore,
+	});
+	stateRef.current = {
+		page,
+		activeTag,
+		sortBy,
+		category,
+		hasMore,
+		loadingMore,
+	};
 
 	const fetchVideos = useCallback(
 		async (p: number, tag: string, sort: string, replace: boolean) => {
@@ -52,7 +70,13 @@ export default function VideoList({
 					sort,
 				};
 				if (tag) params.tag = tag;
-				const res = await api.get("/video/list", { params });
+				if (category) params.category = category;
+				const res =
+					sort === "hot"
+						? await api.get("/video/hot", {
+								params: { page: p, per_page: PER_PAGE, window: "24h" },
+							})
+						: await api.get("/video/list", { params });
 				const { videos: newVids, pages } = res.data;
 				setVideos((prev) => (replace ? newVids : [...prev, ...newVids]));
 				setHasMore(p < pages);
@@ -64,18 +88,27 @@ export default function VideoList({
 				);
 				if (tagSet.size > 0)
 					setAllTags((prev) => [...new Set([...prev, ...tagSet])]);
+				setLoadError(false);
 			} catch {
+				setLoadError(true);
 			} finally {
 				setLoadingMore(false);
 			}
 		},
-		[],
+		[category],
 	);
 
+	// 首次挂载跳过重拉（SSR 已提供第一页数据）；之后切换筛选时重新拉取并回顶
+	const firstRenderRef = useRef(true);
 	useEffect(() => {
+		if (firstRenderRef.current) {
+			firstRenderRef.current = false;
+			return;
+		}
 		setPage(1);
 		fetchVideos(1, activeTag, sortBy, true);
-	}, [activeTag, sortBy, fetchVideos]);
+		window.scrollTo({ top: 0 });
+	}, [activeTag, sortBy, category, fetchVideos]);
 
 	// 无限滚动
 	useEffect(() => {
@@ -132,7 +165,23 @@ export default function VideoList({
 						{loadingMore && (
 							<div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary-600" />
 						)}
-						{!hasMore && (
+						{loadError && (
+							<div className="flex items-center gap-3">
+								<p className="text-gray-400 dark:text-gray-500 text-sm">
+									加载失败
+								</p>
+								<button
+									onClick={() => {
+										setLoadError(false);
+										fetchVideos(1, activeTag, sortBy, true);
+									}}
+									className="px-3 py-1 text-sm text-primary-600 dark:text-primary-400 border border-primary-300 dark:border-primary-700 rounded-lg hover:bg-primary-50 dark:hover:bg-primary-900/20 transition-colors"
+								>
+									重试
+								</button>
+							</div>
+						)}
+						{!hasMore && !loadError && (
 							<p className="text-gray-400 dark:text-gray-500 text-sm">
 								已加载全部视频
 							</p>
@@ -144,7 +193,11 @@ export default function VideoList({
 					<p>{activeTag ? `没有标签为"${activeTag}"的视频` : "暂无视频"}</p>
 					{activeTag && (
 						<button
-							onClick={() => router.push("/")}
+							onClick={() => {
+								const params = new URLSearchParams(searchParams.toString());
+								params.delete("tag");
+								router.push(`${pathname}?${params.toString()}`);
+							}}
 							className="mt-2 text-primary-600 text-sm hover:underline"
 						>
 							清除过滤
@@ -160,8 +213,18 @@ export default function VideoList({
 					className="fixed bottom-20 md:bottom-6 right-6 z-40 w-10 h-10 bg-white dark:bg-[#2a2a2a] border border-gray-200 dark:border-gray-700 rounded-full shadow-lg flex items-center justify-center hover:shadow-xl hover:scale-110 transition-all"
 					aria-label="回到顶部"
 				>
-					<svg className="w-5 h-5 text-gray-600 dark:text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-						<path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 10l7-7m0 0l7 7m-7-7v18" />
+					<svg
+						className="w-5 h-5 text-gray-600 dark:text-gray-400"
+						fill="none"
+						stroke="currentColor"
+						viewBox="0 0 24 24"
+					>
+						<path
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							strokeWidth={2}
+							d="M5 10l7-7m0 0l7 7m-7-7v18"
+						/>
 					</svg>
 				</button>
 			)}

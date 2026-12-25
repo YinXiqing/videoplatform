@@ -36,6 +36,13 @@ export default function VideoDetailClient({
 			});
 	}, [id, initialVideo]);
 
+	// 客户端路由切换视频（相关推荐等）时组件不重挂载：同步新视频并复位错误态
+	useEffect(() => {
+		setVideo(initialVideo);
+		setNotFound(false);
+		setServerError(false);
+	}, [id, initialVideo]);
+
 	if (serverError)
 		return (
 			<div className="min-h-[60vh] flex items-center justify-center">

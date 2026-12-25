@@ -7,6 +7,7 @@ import Toast from "@/components/Toast";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { useModalDismiss } from "@/hooks/useModalDismiss";
 import api from "@/lib/api";
 import type { User } from "@/types";
 
@@ -26,7 +27,11 @@ export default function AdminUsers() {
 	const [search, setSearch] = useState("");
 	const [editing, setEditing] = useState<User | null>(null);
 	const [confirm, setConfirm] = useState<ConfirmState>({ isOpen: false });
-	const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
+	const editModal = useModalDismiss(() => setEditing(null), !!editing);
+	const [toast, setToast] = useState<{
+		msg: string;
+		type: "success" | "error";
+	} | null>(null);
 
 	const fetchUsers = useCallback(async () => {
 		setLoading(true);
@@ -65,12 +70,16 @@ export default function AdminUsers() {
 
 	const saveEdit = async () => {
 		if (!editing) return;
-		await api.put(`/admin/users/${editing.id}`, {
-			role: editing.role,
-			is_active: editing.is_active,
-		});
-		setEditing(null);
-		fetchUsers();
+		try {
+			await api.put(`/admin/users/${editing.id}`, {
+				role: editing.role,
+				is_active: editing.is_active,
+			});
+			setEditing(null);
+			fetchUsers();
+		} catch (e: any) {
+			setToast({ msg: e?.response?.data?.detail || "保存失败", type: "error" });
+		}
 	};
 
 	return (
@@ -111,110 +120,133 @@ export default function AdminUsers() {
 				</Card>
 
 				<Card className="overflow-hidden">
-					{loading ? (
-						<div className="p-6 space-y-4">
-							{[...Array(5)].map((_, i) => (
-								<div key={i} className="flex items-center gap-4 animate-pulse">
-									<div className="w-10 h-10 bg-gray-200 dark:bg-gray-700 rounded-full" />
-									<div className="flex-1 space-y-2">
-										<div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-1/4" />
-										<div className="h-3 bg-gray-200 dark:bg-gray-700 rounded w-1/3" />
-									</div>
-								</div>
-							))}
-						</div>
-					) : users.length === 0 ? (
-						<div className="text-center py-16 text-gray-400 dark:text-gray-500 text-sm">
-							暂无用户
-						</div>
-					) : (
-						<table className="w-full">
-							<thead className="bg-gray-50 dark:bg-gray-900/50 border-b border-gray-200 dark:border-gray-700">
-								<tr>
-									{["用户", "角色", "状态", "注册时间", "操作"].map((h) => (
-										<th
-											key={h}
-											className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase"
-										>
-											{h}
-										</th>
-									))}
-								</tr>
-							</thead>
-							<tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-								{users.map((u) => (
-									<tr
-										key={u.id}
-										className="hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors"
+					<div className="overflow-x-auto">
+						{loading ? (
+							<div className="p-6 space-y-4">
+								{[...Array(5)].map((_, i) => (
+									<div
+										key={i}
+										className="flex items-center gap-4 animate-pulse"
 									>
-										<td className="px-6 py-4">
-											<div className="flex items-center gap-3">
-												<div className="w-9 h-9 bg-primary-100 dark:bg-primary-900/30 rounded-full flex items-center justify-center shrink-0">
-													<span className="text-sm font-semibold text-primary-700 dark:text-primary-400">
-														{u.username.charAt(0).toUpperCase()}
-													</span>
-												</div>
-												<div>
-													<p className="text-sm font-medium text-gray-900 dark:text-gray-100">
-														{u.username}
-													</p>
-													<p className="text-xs text-gray-500 dark:text-gray-400">
-														{u.email}
-													</p>
-												</div>
-											</div>
-										</td>
-										<td className="px-6 py-4">
-											<Badge
-												variant={u.role === "admin" ? "default" : "outline"}
-											>
-												{u.role === "admin" ? "管理员" : "普通用户"}
-											</Badge>
-										</td>
-										<td className="px-6 py-4">
-											<Badge variant={u.is_active ? "success" : "destructive"}>
-												{u.is_active ? "正常" : "已禁用"}
-											</Badge>
-										</td>
-										<td className="px-6 py-4 text-sm text-gray-500 dark:text-gray-400">
-											{new Date(u.created_at).toLocaleDateString()}
-										</td>
-										<td className="px-6 py-4">
-											<div className="flex items-center gap-2">
-												<Button
-													size="sm"
-													variant="outline"
-													onClick={() => setEditing({ ...u })}
-												>
-													<Pencil className="w-3 h-3" />
-												</Button>
-												<Button
-													size="sm"
-													variant="outline"
-													onClick={() =>
-														api
-															.put(`/admin/users/${u.id}`, {
-																is_active: !u.is_active,
-															})
-															.then(fetchUsers)
-													}
-												>
-													{u.is_active ? "禁用" : "启用"}
-												</Button>
-												<Button
-													size="sm"
-													variant="outline"
-													onClick={() => deleteUser(u.id)}
-												>
-													<Trash2 className="w-3 h-3 text-red-500" />
-												</Button>
-											</div>
-										</td>
-									</tr>
+										<div className="w-10 h-10 bg-gray-200 dark:bg-gray-700 rounded-full" />
+										<div className="flex-1 space-y-2">
+											<div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-1/4" />
+											<div className="h-3 bg-gray-200 dark:bg-gray-700 rounded w-1/3" />
+										</div>
+									</div>
 								))}
-							</tbody>
-						</table>
-					)}
+							</div>
+						) : users.length === 0 ? (
+							<div className="text-center py-16 text-gray-400 dark:text-gray-500 text-sm">
+								暂无用户
+							</div>
+						) : (
+							<table className="w-full">
+								<thead className="bg-gray-50 dark:bg-gray-900/50 border-b border-gray-200 dark:border-gray-700">
+									<tr>
+										{["用户", "角色", "状态", "注册时间", "操作"].map((h) => (
+											<th
+												key={h}
+												className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase"
+											>
+												{h}
+											</th>
+										))}
+									</tr>
+								</thead>
+								<tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+									{users.map((u) => (
+										<tr
+											key={u.id}
+											className="hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors"
+										>
+											<td className="px-6 py-4">
+												<div className="flex items-center gap-3">
+													<div className="w-9 h-9 bg-primary-100 dark:bg-primary-900/30 rounded-full flex items-center justify-center shrink-0">
+														<span className="text-sm font-semibold text-primary-700 dark:text-primary-400">
+															{u.username.charAt(0).toUpperCase()}
+														</span>
+													</div>
+													<div>
+														<p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+															{u.username}
+														</p>
+														<p className="text-xs text-gray-500 dark:text-gray-400">
+															{u.email}
+														</p>
+													</div>
+												</div>
+											</td>
+											<td className="px-6 py-4">
+												<Badge
+													variant={u.role === "admin" ? "default" : "outline"}
+												>
+													{u.role === "admin" ? "管理员" : "普通用户"}
+												</Badge>
+											</td>
+											<td className="px-6 py-4">
+												<Badge
+													variant={u.is_active ? "success" : "destructive"}
+												>
+													{u.is_active ? "正常" : "已禁用"}
+												</Badge>
+											</td>
+											<td className="px-6 py-4 text-sm text-gray-500 dark:text-gray-400">
+												{new Date(u.created_at).toLocaleDateString()}
+											</td>
+											<td className="px-6 py-4">
+												<div className="flex items-center gap-2">
+													<Button
+														size="sm"
+														variant="outline"
+														onClick={() => setEditing({ ...u })}
+													>
+														<Pencil className="w-3 h-3" />
+													</Button>
+													<Button
+														size="sm"
+														variant="outline"
+														onClick={() =>
+															setConfirm({
+																isOpen: true,
+																type: u.is_active ? "danger" : "info",
+																title: u.is_active ? "禁用用户" : "启用用户",
+																message: `确定要${u.is_active ? "禁用" : "启用"}用户 ${u.username} 吗？`,
+																onConfirm: async () => {
+																	try {
+																		await api.put(`/admin/users/${u.id}`, {
+																			is_active: !u.is_active,
+																		});
+																		fetchUsers();
+																	} catch (e: any) {
+																		setToast({
+																			msg:
+																				e?.response?.data?.detail || "操作失败",
+																			type: "error",
+																		});
+																	}
+																	setConfirm({ isOpen: false });
+																},
+															})
+														}
+													>
+														{u.is_active ? "禁用" : "启用"}
+													</Button>
+													<Button
+														size="sm"
+														variant="outline"
+														onClick={() => deleteUser(u.id)}
+													>
+														<Trash2 className="w-3 h-3 text-red-500" />
+													</Button>
+												</div>
+											</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						)}
+					</div>
 				</Card>
 
 				{totalPages > 1 && (
@@ -243,8 +275,14 @@ export default function AdminUsers() {
 			</div>
 
 			{editing && (
-				<div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-					<Card className="w-full max-w-md">
+				<div
+					className="fixed inset-0 bg-black/50 flex items-center justify-center z-[90] p-4"
+					onClick={editModal.onBackdropClick}
+				>
+					<Card
+						className="w-full max-w-md"
+						onClick={(e) => e.stopPropagation()}
+					>
 						<div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700">
 							<h2 className="font-semibold text-gray-900 dark:text-gray-100">
 								编辑用户
@@ -318,6 +356,13 @@ export default function AdminUsers() {
 				confirmText="确认"
 				cancelText="取消"
 			/>
+			{toast && (
+				<Toast
+					message={toast.msg}
+					type={toast.type}
+					onClose={() => setToast(null)}
+				/>
+			)}
 		</RequireAdmin>
 	);
 }

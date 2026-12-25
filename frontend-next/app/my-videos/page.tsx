@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import VideoPreviewModal from "@/components/VideoPreviewModal";
+import { useModalDismiss } from "@/hooks/useModalDismiss";
 import api from "@/lib/api";
 import type { Video } from "@/types";
 
@@ -67,12 +68,13 @@ export default function MyVideos() {
 	const [editing, setEditing] = useState<EditingVideo | null>(null);
 	const [confirm, setConfirm] = useState<ConfirmState>({ isOpen: false });
 	const [preview, setPreview] = useState<Video | null>(null);
+	const editModal = useModalDismiss(() => setEditing(null), !!editing);
 	const [page, setPage] = useState(1);
 	const [totalPages, setTotalPages] = useState(1);
 	const PER_PAGE = 10;
 
-	const fetchVideos = async (p = 1) => {
-		setLoading(true);
+	const fetchVideos = async (p = 1, silent = false) => {
+		if (!silent) setLoading(true);
 		try {
 			const res = await api.get("/video/my-videos", {
 				params: { page: p, per_page: PER_PAGE },
@@ -81,13 +83,22 @@ export default function MyVideos() {
 			setTotalPages(res.data.pages);
 		} catch {
 		} finally {
-			setLoading(false);
+			if (!silent) setLoading(false);
 		}
 	};
 	useEffect(() => {
 		fetchVideos(page);
 	}, [page]);
 
+	// 存在转码中的视频时轮询进度（5s），转码完成自动停止
+	const transcoding = videos.some(
+		(v) => v.status === "pending" && !v.hls_ready,
+	);
+	useEffect(() => {
+		if (!transcoding) return;
+		const t = setInterval(() => fetchVideos(page, true), 5000);
+		return () => clearInterval(t);
+	}, [transcoding, page]);
 
 	const deleteVideo = (id: number) =>
 		setConfirm({
@@ -219,7 +230,15 @@ export default function MyVideos() {
 															{v.title}
 														</Link>
 													</h3>
-													{statusBadge(v.status)}
+													{v.status === "pending" && !v.hls_ready ? (
+														<span className="px-2 py-1 text-xs font-medium rounded-full bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300">
+															{v.transcode_progress > 0
+																? `转码中 ${v.transcode_progress}%`
+																: "转码中"}
+														</span>
+													) : (
+														statusBadge(v.status)
+													)}
 												</div>
 												<p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
 													{fmt(v.view_count)} 次观看 ·{" "}
@@ -308,8 +327,14 @@ export default function MyVideos() {
 				</div>
 
 				{editing && (
-					<div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-						<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto">
+					<div
+						className="fixed inset-0 bg-black/50 flex items-center justify-center z-[90]"
+						onClick={editModal.onBackdropClick}
+					>
+						<div
+							className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto"
+							onClick={(e) => e.stopPropagation()}
+						>
 							<h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">
 								编辑视频信息
 							</h3>

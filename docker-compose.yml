@@ -1,0 +1,100 @@
+name: videoplatform
+
+# 本机开发栈：nginx(80) → web(Next dev 3000) / api(FastAPI 5000)，worker 独立跑后台任务
+# 生产部署时按需拆分 dev/prod override（域名、HTTPS、web 换 next build+start）
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: videoplatform
+      POSTGRES_PASSWORD: videoplatform
+      POSTGRES_DB: videoplatform
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U videoplatform -d videoplatform"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://videoplatform:videoplatform@postgres/videoplatform
+      REDIS_URL: redis://redis:6379/0
+      UPLOAD_FOLDER: /app/uploads
+      # 部署在 nginx 后：信任 X-Forwarded-For，IP 去重/限流按真实客户端 IP 生效
+      TRUST_PROXY: "true"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    command: ["arq", "app.worker.WorkerSettings"]
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://videoplatform:videoplatform@postgres/videoplatform
+      REDIS_URL: redis://redis:6379/0
+      UPLOAD_FOLDER: /app/uploads
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build: ./frontend-next
+    environment:
+      BACKEND_URL: http://api:5000
+    volumes:
+      - ./frontend-next:/app
+      - web_node_modules:/app/node_modules
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - uploads:/srv/uploads:ro
+    depends_on:
+      - api
+      - web
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  uploads:
+  web_node_modules:

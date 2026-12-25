@@ -7,7 +7,7 @@ const nextConfig: NextConfig = {
 	devIndicators: false,
 	allowedDevOrigins: ["192.168.1.16"],
 	experimental: {
-		proxyClientMaxBodySize: 200 * 1024 * 1024, // 200MB
+		proxyClientMaxBodySize: 500 * 1024 * 1024, // 与后端 MAX_UPLOAD_SIZE 对齐
 	},
 	async rewrites() {
 		return [

@@ -1,17 +1,23 @@
 "use client";
-import { Pencil, Camera, Users, Heart, Video as VideoIcon } from "lucide-react";
+import { Camera, Heart, Pencil, Users, Video as VideoIcon } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAuth } from "@/contexts/AuthContext";
-import VideoCard from "@/components/VideoCard";
 import Toast from "@/components/Toast";
+import VideoCard from "@/components/VideoCard";
+import { useAuth } from "@/contexts/AuthContext";
 import api from "@/lib/api";
-import type { Video, User } from "@/types";
+import type { Video } from "@/types";
 
 interface ProfileData {
-	user: { id: number; username: string; avatar: string | null; bio: string | null; created_at: string };
+	user: {
+		id: number;
+		username: string;
+		avatar: string | null;
+		bio: string | null;
+		created_at: string;
+	};
 	video_count: number;
 	follower_count: number;
 	following_count: number;
@@ -19,31 +25,53 @@ interface ProfileData {
 }
 
 const fmt = (s: number) =>
-	s >= 1e6 ? `${(s / 1e6).toFixed(1)}M` : s >= 1e3 ? `${(s / 1e3).toFixed(1)}K` : String(s);
+	s >= 1e6
+		? `${(s / 1e6).toFixed(1)}M`
+		: s >= 1e3
+			? `${(s / 1e3).toFixed(1)}K`
+			: String(s);
 const dur = (s: number | null) =>
-	s ? `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}` : "00:00";
+	s
+		? `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`
+		: "00:00";
 
 const tabs = ["video", "following", "favorite"] as const;
 type Tab = (typeof tabs)[number];
-const tabLabels: Record<Tab, string> = { video: "作品", following: "关注", favorite: "收藏" };
-const tabIcons: Record<Tab, any> = { video: VideoIcon, following: Users, favorite: Heart };
+const tabLabels: Record<Tab, string> = {
+	video: "作品",
+	following: "关注",
+	favorite: "收藏",
+};
+const tabIcons: Record<Tab, any> = {
+	video: VideoIcon,
+	following: Users,
+	favorite: Heart,
+};
 
 export default function UserPage() {
 	const { id } = useParams<{ id: string }>();
 	const { user: currentUser } = useAuth();
 	const [profile, setProfile] = useState<ProfileData | null>(null);
 	const [videos, setVideos] = useState<Video[]>([]);
-	const [following, setFollowing] = useState<{ id: number; username: string; avatar: string | null }[]>([]);
-	const [favorites, setFavorites] = useState<{ created_at: string; video: Video }[]>([]);
+	const [following, setFollowing] = useState<
+		{ id: number; username: string; avatar: string | null }[]
+	>([]);
+	const [favorites, setFavorites] = useState<
+		{ created_at: string; video: Video }[]
+	>([]);
 	const [loading, setLoading] = useState(true);
 	const [tab, setTab] = useState<Tab>("video");
 	const [editingBio, setEditingBio] = useState(false);
 	const [bioText, setBioText] = useState("");
-	const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
+	const [toast, setToast] = useState<{
+		msg: string;
+		type: "success" | "error";
+	} | null>(null);
 	const fileRef = useRef<HTMLInputElement>(null);
 
-	const showToast = (msg: string, type: "success" | "error" = "success") => setToast({ msg, type });
-	const userId = parseInt(id);
+	const showToast = (msg: string, type: "success" | "error" = "success") =>
+		setToast({ msg, type });
+	const userId = parseInt(id, 10);
 
 	const fetchProfile = useCallback(async () => {
 		try {
@@ -75,8 +103,12 @@ export default function UserPage() {
 
 	useEffect(() => {
 		setLoading(true);
-		Promise.all([fetchProfile(), fetchVideos(), fetchFollowing(), fetchFavorites()])
-			.finally(() => setLoading(false));
+		Promise.all([
+			fetchProfile(),
+			fetchVideos(),
+			fetchFollowing(),
+			fetchFavorites(),
+		]).finally(() => setLoading(false));
 	}, [fetchProfile, fetchVideos, fetchFollowing, fetchFavorites]);
 
 	useEffect(() => {
@@ -91,11 +123,15 @@ export default function UserPage() {
 		if (!currentUser) return;
 		try {
 			const res = await api.post(`/follow/${userId}`);
-			setProfile((p) => p ? {
-				...p,
-				is_following: res.data.following,
-				follower_count: p.follower_count + (res.data.following ? 1 : -1),
-			} : p);
+			setProfile((p) =>
+				p
+					? {
+							...p,
+							is_following: res.data.following,
+							follower_count: p.follower_count + (res.data.following ? 1 : -1),
+						}
+					: p,
+			);
 		} catch (e: any) {
 			showToast(e?.response?.data?.detail || "操作失败", "error");
 		}
@@ -104,7 +140,7 @@ export default function UserPage() {
 	const saveBio = async () => {
 		try {
 			await api.put("/user/profile", { bio: bioText });
-			setProfile((p) => p ? { ...p, user: { ...p.user, bio: bioText } } : p);
+			setProfile((p) => (p ? { ...p, user: { ...p.user, bio: bioText } } : p));
 			setEditingBio(false);
 			showToast("简介已更新");
 		} catch {
@@ -119,7 +155,9 @@ export default function UserPage() {
 		form.append("avatar", file);
 		try {
 			const res = await api.post("/user/profile/avatar", form);
-			setProfile((p) => p ? { ...p, user: { ...p.user, avatar: res.data.avatar } } : p);
+			setProfile((p) =>
+				p ? { ...p, user: { ...p.user, avatar: res.data.avatar } } : p,
+			);
 			showToast("头像已更新");
 		} catch (e: any) {
 			showToast(e?.response?.data?.detail || "上传失败", "error");
@@ -140,7 +178,10 @@ export default function UserPage() {
 					</div>
 					<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
 						{[...Array(6)].map((_, i) => (
-							<div key={i} className="aspect-video bg-gray-200 dark:bg-[#333] rounded-xl" />
+							<div
+								key={i}
+								className="aspect-video bg-gray-200 dark:bg-[#333] rounded-xl"
+							/>
 						))}
 					</div>
 				</div>
@@ -148,10 +189,13 @@ export default function UserPage() {
 		);
 	}
 
-	if (!profile) return <div className="text-center py-16 text-gray-400">用户不存在</div>;
+	if (!profile)
+		return <div className="text-center py-16 text-gray-400">用户不存在</div>;
 
 	const isSelf = currentUser?.id === userId;
-	const avatarUrl = profile.user.avatar ? `/uploads/${profile.user.avatar}` : null;
+	const avatarUrl = profile.user.avatar
+		? `/uploads/${profile.user.avatar}`
+		: null;
 
 	return (
 		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
@@ -162,7 +206,13 @@ export default function UserPage() {
 						<div className="relative group">
 							<div className="w-24 h-24 rounded-full overflow-hidden bg-primary-100 dark:bg-primary-900/30 flex items-center justify-center shrink-0">
 								{avatarUrl ? (
-									<Image src={avatarUrl} alt={profile.user.username} fill className="object-cover" sizes="96px" />
+									<Image
+										src={avatarUrl}
+										alt={profile.user.username}
+										fill
+										className="object-cover"
+										sizes="96px"
+									/>
 								) : (
 									<span className="text-3xl font-bold text-primary-600 dark:text-primary-400">
 										{profile.user.username?.charAt(0).toUpperCase() || "U"}
@@ -177,7 +227,13 @@ export default function UserPage() {
 									<Camera className="w-6 h-6 text-white" />
 								</button>
 							)}
-							<input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarUpload} />
+							<input
+								ref={fileRef}
+								type="file"
+								accept="image/*"
+								className="hidden"
+								onChange={handleAvatarUpload}
+							/>
 						</div>
 
 						<div className="flex-1 text-center sm:text-left">
@@ -192,20 +248,32 @@ export default function UserPage() {
 										onChange={(e) => setBioText(e.target.value)}
 										className="flex-1 border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-1.5 text-sm dark:bg-[#2a2a2a] dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-primary-500"
 										placeholder="写一段简介..."
-										autoFocus
 									/>
-									<button onClick={saveBio} className="px-3 py-1.5 bg-primary-600 text-white text-sm rounded-lg hover:bg-primary-700">
+									<button
+										onClick={saveBio}
+										className="px-3 py-1.5 bg-primary-600 text-white text-sm rounded-lg hover:bg-primary-700"
+									>
 										保存
 									</button>
-									<button onClick={() => setEditingBio(false)} className="px-3 py-1.5 text-sm text-gray-500 hover:text-gray-700">
+									<button
+										onClick={() => setEditingBio(false)}
+										className="px-3 py-1.5 text-sm text-gray-500 hover:text-gray-700"
+									>
 										取消
 									</button>
 								</div>
 							) : (
 								<p className="mt-1 text-gray-500 dark:text-gray-400 text-sm">
-									{profile.user.bio || (isSelf ? "还没有填写简介" : "这个人很懒，什么都没写")}
+									{profile.user.bio ||
+										(isSelf ? "还没有填写简介" : "这个人很懒，什么都没写")}
 									{isSelf && (
-										<button onClick={() => { setBioText(profile.user.bio || ""); setEditingBio(true); }} className="ml-2 text-primary-600 hover:text-primary-700 inline-flex items-center gap-0.5">
+										<button
+											onClick={() => {
+												setBioText(profile.user.bio || "");
+												setEditingBio(true);
+											}}
+											className="ml-2 text-primary-600 hover:text-primary-700 inline-flex items-center gap-0.5"
+										>
 											<Pencil className="w-3 h-3" /> 编辑
 										</button>
 									)}
@@ -213,9 +281,24 @@ export default function UserPage() {
 							)}
 
 							<div className="flex items-center justify-center sm:justify-start gap-6 mt-4 text-sm text-gray-500 dark:text-gray-400">
-								<span><strong className="text-gray-900 dark:text-gray-100">{fmt(profile.video_count)}</strong> 视频</span>
-								<span><strong className="text-gray-900 dark:text-gray-100">{fmt(profile.follower_count)}</strong> 粉丝</span>
-								<span><strong className="text-gray-900 dark:text-gray-100">{fmt(profile.following_count)}</strong> 关注</span>
+								<span>
+									<strong className="text-gray-900 dark:text-gray-100">
+										{fmt(profile.video_count)}
+									</strong>{" "}
+									视频
+								</span>
+								<span>
+									<strong className="text-gray-900 dark:text-gray-100">
+										{fmt(profile.follower_count)}
+									</strong>{" "}
+									粉丝
+								</span>
+								<span>
+									<strong className="text-gray-900 dark:text-gray-100">
+										{fmt(profile.following_count)}
+									</strong>{" "}
+									关注
+								</span>
 							</div>
 						</div>
 
@@ -256,21 +339,30 @@ export default function UserPage() {
 				</div>
 
 				{/* Tab 内容 */}
-				{tab === "video" && (
-					videos.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">暂无作品</p>
+				{tab === "video" &&
+					(videos.length === 0 ? (
+						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
+							暂无作品
+						</p>
 					) : (
 						<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
 							{videos.map((v, i) => (
-								<VideoCard key={v.id} video={v} formatViews={fmt} formatDuration={dur} priority={i < 4} />
+								<VideoCard
+									key={v.id}
+									video={v}
+									formatViews={fmt}
+									formatDuration={dur}
+									priority={i < 4}
+								/>
 							))}
 						</div>
-					)
-				)}
+					))}
 
-				{tab === "following" && (
-					following.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">还没有关注任何作者</p>
+				{tab === "following" &&
+					(following.length === 0 ? (
+						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
+							还没有关注任何作者
+						</p>
 					) : (
 						<div className="space-y-2">
 							{following.map((u) => (
@@ -281,23 +373,32 @@ export default function UserPage() {
 								>
 									<div className="w-10 h-10 rounded-full overflow-hidden bg-primary-100 dark:bg-primary-900/30 flex items-center justify-center shrink-0">
 										{u.avatar ? (
-											<Image src={`/uploads/${u.avatar}`} alt={u.username} fill className="object-cover" sizes="40px" />
+											<Image
+												src={`/uploads/${u.avatar}`}
+												alt={u.username}
+												fill
+												className="object-cover"
+												sizes="40px"
+											/>
 										) : (
 											<span className="text-sm font-semibold text-primary-700 dark:text-primary-400">
 												{u.username?.charAt(0).toUpperCase() || "U"}
 											</span>
 										)}
 									</div>
-									<span className="font-medium text-gray-900 dark:text-gray-100">{u.username}</span>
+									<span className="font-medium text-gray-900 dark:text-gray-100">
+										{u.username}
+									</span>
 								</Link>
 							))}
 						</div>
-					)
-				)}
+					))}
 
-				{tab === "favorite" && (
-					favorites.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">还没有收藏视频</p>
+				{tab === "favorite" &&
+					(favorites.length === 0 ? (
+						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
+							还没有收藏视频
+						</p>
 					) : (
 						<div className="space-y-3">
 							{favorites.map(({ video }) => (
@@ -308,7 +409,13 @@ export default function UserPage() {
 								>
 									<div className="relative w-40 h-24 bg-gray-900 rounded-lg overflow-hidden flex-shrink-0">
 										{video.cover_image ? (
-											<Image src={`/api/video/cover/${video.id}`} alt={video.title} fill className="object-cover" sizes="160px" />
+											<Image
+												src={`/api/video/cover/${video.id}`}
+												alt={video.title}
+												fill
+												className="object-cover"
+												sizes="160px"
+											/>
 										) : (
 											<div className="w-full h-full bg-gradient-to-br from-primary-400 to-primary-600" />
 										)}
@@ -319,17 +426,26 @@ export default function UserPage() {
 										)}
 									</div>
 									<div className="flex-1 min-w-0">
-										<h3 className="font-medium text-gray-900 dark:text-gray-100 line-clamp-2 mb-1">{video.title}</h3>
-										<p className="text-sm text-gray-500 dark:text-gray-400">{video.author}</p>
+										<h3 className="font-medium text-gray-900 dark:text-gray-100 line-clamp-2 mb-1">
+											{video.title}
+										</h3>
+										<p className="text-sm text-gray-500 dark:text-gray-400">
+											{video.author}
+										</p>
 									</div>
 								</Link>
 							))}
 						</div>
-					)
-				)}
+					))}
 			</div>
 
-			{toast && <Toast message={toast.msg} type={toast.type} onClose={() => setToast(null)} />}
+			{toast && (
+				<Toast
+					message={toast.msg}
+					type={toast.type}
+					onClose={() => setToast(null)}
+				/>
+			)}
 		</div>
 	);
 }

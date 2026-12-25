@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import VideoPreviewModal from "@/components/VideoPreviewModal";
+import { useModalDismiss } from "@/hooks/useModalDismiss";
 import api from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { Video } from "@/types";
@@ -60,8 +61,12 @@ function AdminVideosInner() {
 	const [selected, setSelected] = useState<number[]>([]);
 	const [editing, setEditing] = useState<Video | null>(null);
 	const [confirm, setConfirm] = useState<ConfirmState>({ isOpen: false });
-	const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
+	const [toast, setToast] = useState<{
+		msg: string;
+		type: "success" | "error";
+	} | null>(null);
 	const [preview, setPreview] = useState<Video | null>(null);
+	const editModal = useModalDismiss(() => setEditing(null), !!editing);
 
 	const fetchVideos = useCallback(async () => {
 		setLoading(true);
@@ -82,25 +87,38 @@ function AdminVideosInner() {
 	useEffect(() => {
 		fetchVideos();
 	}, [fetchVideos]);
+	// 切换状态 tab 时重置页码，避免带着旧页码请求新筛选
 	useEffect(() => {
 		setPage(1);
-	}, []);
+	}, [statusFilter]);
 
 	const showToast = (msg: string, type: "success" | "error" = "success") =>
 		setToast({ msg, type });
 
+	const bulkUpdateConfirm = (status: string) =>
+		setConfirm({
+			isOpen: true,
+			type: status === "rejected" ? "danger" : "info",
+			title: status === "rejected" ? "批量拒绝" : "批量通过",
+			message:
+				status === "rejected"
+					? `确定要拒绝选中的 ${selected.length} 个视频吗？文件将被删除，且相同内容将被禁止再上传。`
+					: `确定要通过选中的 ${selected.length} 个视频吗？`,
+			onConfirm: () => bulkUpdate(status),
+		});
+
 	const bulkUpdate = async (status: string, ids?: number[]) => {
 		try {
-		const toUpdate = ids ?? selected;
-		if (!toUpdate.length) return;
-		await api.post("/admin/videos/bulk-update", {
-			video_ids: toUpdate,
-			status,
-		});
-		fetchVideos();
-		showToast("操作成功");
+			const toUpdate = ids ?? selected;
+			if (!toUpdate.length) return;
+			await api.post("/admin/videos/bulk-update", {
+				video_ids: toUpdate,
+				status,
+			});
+			fetchVideos();
+			showToast("操作成功");
 		} catch (e: any) {
-		showToast(e?.response?.data?.detail || "操作失败", "error");
+			showToast(e?.response?.data?.detail || "操作失败", "error");
 		}
 	};
 
@@ -111,8 +129,13 @@ function AdminVideosInner() {
 			title: "删除视频",
 			message: "确定要删除这个视频吗？",
 			onConfirm: async () => {
-				await api.delete(`/admin/videos/${id}`);
-				fetchVideos();
+				try {
+					await api.delete(`/admin/videos/${id}`);
+					fetchVideos();
+					showToast("删除成功");
+				} catch (e: any) {
+					showToast(e?.response?.data?.detail || "删除失败", "error");
+				}
 				setConfirm({ isOpen: false });
 			},
 		});
@@ -134,17 +157,17 @@ function AdminVideosInner() {
 
 	const saveEdit = async () => {
 		try {
-		if (!editing) return;
-		await api.put(`/admin/videos/${editing.id}`, {
-			title: editing.title,
-			description: editing.description,
-			status: editing.status,
-		});
-		setEditing(null);
-		fetchVideos();
-		showToast("保存成功");
+			if (!editing) return;
+			await api.put(`/admin/videos/${editing.id}`, {
+				title: editing.title,
+				description: editing.description,
+				status: editing.status,
+			});
+			setEditing(null);
+			fetchVideos();
+			showToast("保存成功");
 		} catch (e: any) {
-		showToast(e?.response?.data?.detail || "保存失败", "error");
+			showToast(e?.response?.data?.detail || "保存失败", "error");
 		}
 	};
 
@@ -220,14 +243,14 @@ function AdminVideosInner() {
 							<Button
 								size="sm"
 								variant="success"
-								onClick={() => bulkUpdate("approved")}
+								onClick={() => bulkUpdateConfirm("approved")}
 							>
 								批量通过
 							</Button>
 							<Button
 								size="sm"
 								variant="destructive"
-								onClick={() => bulkUpdate("rejected")}
+								onClick={() => bulkUpdateConfirm("rejected")}
 							>
 								批量拒绝
 							</Button>
@@ -327,7 +350,7 @@ function AdminVideosInner() {
 											<div className="hidden md:block col-span-2 text-sm text-gray-600 dark:text-gray-400">
 												{v.author}
 											</div>
-											<div className="hidden md:block col-span-2">
+											<div className="block col-span-2">
 												{statusBadge(v.status)}
 											</div>
 											<div className="col-span-2 flex items-center justify-end md:justify-center gap-1 ml-auto md:ml-0">
@@ -422,8 +445,14 @@ function AdminVideosInner() {
 
 			{/* 编辑弹窗 */}
 			{editing && (
-				<div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-					<Card className="w-full max-w-lg">
+				<div
+					className="fixed inset-0 bg-black/50 flex items-center justify-center z-[90] p-4"
+					onClick={editModal.onBackdropClick}
+				>
+					<Card
+						className="w-full max-w-lg"
+						onClick={(e) => e.stopPropagation()}
+					>
 						<div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700">
 							<h2 className="font-semibold text-gray-900 dark:text-gray-100">
 								编辑视频
@@ -497,6 +526,13 @@ function AdminVideosInner() {
 			/>
 			{preview && (
 				<VideoPreviewModal video={preview} onClose={() => setPreview(null)} />
+			)}
+			{toast && (
+				<Toast
+					message={toast.msg}
+					type={toast.type}
+					onClose={() => setToast(null)}
+				/>
 			)}
 		</RequireAdmin>
 	);

@@ -106,7 +106,9 @@ export default function AdminScraper() {
 		try {
 			const res = await api.get("/admin/scraped?status=all&per_page=50");
 			setVideos(res.data.scraped_videos);
-		} catch (e) { console.error("scraper fetch failed:", e) }
+		} catch (e) {
+			console.error("scraper fetch failed:", e);
+		}
 	}, []);
 
 	useEffect(() => {
@@ -132,7 +134,9 @@ export default function AdminScraper() {
 					if (download_status === "done") showToast("下载完成，可以发布了");
 					if (download_status === "failed") showToast("下载失败", "error");
 				}
-			} catch (e) { console.error("scraper fetch failed:", e) }
+			} catch (e) {
+				console.error("scraper fetch failed:", e);
+			}
 		}, 2000);
 	}, []);
 
@@ -161,7 +165,12 @@ export default function AdminScraper() {
 						.map((u: string) => u.trim())
 						.filter(Boolean),
 				});
-				showToast(res.data.message);
+				const details = res.data.failed_details || [];
+				showToast(
+					details.length > 0
+						? `${res.data.message}（如：${details[0].reason}）`
+						: res.data.message,
+				);
 			} else {
 				await api.post("/admin/scrape", { url });
 				showToast("抓取成功，请点击下载");
@@ -566,6 +575,7 @@ export default function AdminScraper() {
 											{v.duration
 												? ` · ${String(Math.floor(v.duration / 60)).padStart(2, "0")}:${String(v.duration % 60).padStart(2, "0")}`
 												: ""}
+											{v.resolution ? ` · ${v.resolution}` : ""}
 										</p>
 										{v.download_status === "downloading" && (
 											<div className="mt-1.5 flex items-center gap-2">

@@ -1,25 +1,46 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import api from "@/lib/api";
+import type { Category } from "@/types";
 
 export default function Upload() {
 	const router = useRouter();
 	const fileRef = useRef<HTMLInputElement>(null);
 	const coverRef = useRef<HTMLInputElement>(null);
 	const [form, setForm] = useState({ title: "", description: "", tags: "" });
+	const [category, setCategory] = useState("");
+	const [categories, setCategories] = useState<Category[]>([]);
 	const [videoFile, setVideoFile] = useState<File | null>(null);
 	const [coverFile, setCoverFile] = useState<File | null>(null);
 	const [coverPreview, setCoverPreview] = useState<string | null>(null);
 	const [uploading, setUploading] = useState(false);
 	const [progress, setProgress] = useState(0);
 	const [error, setError] = useState("");
-	const [success, _setSuccess] = useState(false);
+	const [success, setSuccess] = useState(false);
+
+	// 上传中离开页面时提醒，避免静默丢失上传
+	useEffect(() => {
+		if (!uploading) return;
+		const warn = (e: BeforeUnloadEvent) => {
+			e.preventDefault();
+		};
+		window.addEventListener("beforeunload", warn);
+		return () => window.removeEventListener("beforeunload", warn);
+	}, [uploading]);
+
+	useEffect(() => {
+		api
+			.get("/video/categories")
+			.then((r) => setCategories(r.data.categories || []))
+			.catch(() => {});
+	}, []);
 
 	const handleVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
 		const f = e.target.files?.[0];
 		if (!f) return;
+		if (!f.type.startsWith("video/")) return setError("请上传视频文件");
 		if (f.size > 500 * 1024 * 1024)
 			return setError("视频文件大小不能超过500MB");
 		setVideoFile(f);
@@ -40,6 +61,8 @@ export default function Upload() {
 	const handleCover = (e: React.ChangeEvent<HTMLInputElement>) => {
 		const f = e.target.files?.[0];
 		if (!f) return;
+		if (!f.type.startsWith("image/")) return setError("封面必须为图片文件");
+		if (f.size > 10 * 1024 * 1024) return setError("封面图片不能超10MB");
 		setCoverFile(f);
 		setCoverPreview(URL.createObjectURL(f));
 		setError("");
@@ -57,6 +80,7 @@ export default function Upload() {
 		data.append("title", form.title);
 		data.append("description", form.description);
 		data.append("tags", form.tags);
+		if (category) data.append("category", category);
 		if (coverFile) data.append("cover", coverFile);
 		try {
 			await api.post("/video/upload", data, {
@@ -67,7 +91,7 @@ export default function Upload() {
 				},
 			});
 			setProgress(100);
-			router.push("/my-videos");
+			setSuccess(true);
 		} catch (err: any) {
 			setError(err.response?.data?.detail || "上传失败，请重试");
 		} finally {
@@ -273,6 +297,23 @@ export default function Upload() {
 								</div>
 							</div>
 							<div className="space-y-4">
+								<div>
+									<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+										分类
+									</label>
+									<select
+										value={category}
+										onChange={(e) => setCategory(e.target.value)}
+										className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100"
+									>
+										<option value="">未分类</option>
+										{categories.map((c) => (
+											<option key={c.id} value={c.slug}>
+												{c.name}
+											</option>
+										))}
+									</select>
+								</div>
 								{(
 									[
 										{
@@ -341,7 +382,8 @@ export default function Upload() {
 							<button
 								type="button"
 								onClick={() => router.push("/my-videos")}
-								className="px-6 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800"
+								disabled={uploading}
+								className="px-6 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
 							>
 								取消
 							</button>

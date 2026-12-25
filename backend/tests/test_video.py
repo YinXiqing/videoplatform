@@ -87,13 +87,6 @@ async def test_history_unauthorized(client):
 
 
 @pytest.mark.asyncio
-async def test_rate_unauthorized(client):
-    """未登录点赞应返回 401"""
-    res = await client.post("/api/video/rate/1", json={"type": "like"})
-    assert res.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_admin_endpoints_forbidden(client):
     """非管理员访问管理端点应返回 401"""
     res = await client.get("/api/admin/users")

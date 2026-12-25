@@ -7,6 +7,54 @@ on:
     branches: [master]
 
 jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: videoplatform
+          POSTGRES_PASSWORD: videoplatform
+          POSTGRES_DB: videoplatform
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U videoplatform -d videoplatform"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run migrations
+        run: uv run alembic upgrade head
+
+      - name: Run tests
+        run: uv run pytest
+        env:
+          DATABASE_URL: postgresql+asyncpg://videoplatform:videoplatform@localhost/videoplatform
+          REDIS_URL: redis://localhost:6379/0
+          SECRET_KEY: ci-test-secret-key
+          JWT_SECRET_KEY: ci-test-jwt-secret-key
+          TESTING: "true"
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -27,36 +75,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Lint
-        run: pnpm lint
+        run: pnpm biome ci .
 
       - name: Type check
         run: pnpm tsc --noEmit
 
+      - name: Unit tests
+        run: pnpm test
+
       - name: Build
         run: pnpm build
-
-  backend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install uv
-        run: pip install uv
-
-      - name: Install dependencies
-        run: uv sync
-
-      - name: Run tests
-        run: uv run pytest
         env:
-          DATABASE_URL: sqlite+aiosqlite:///test.db
-          SECRET_KEY: test-secret-key
-          JWT_SECRET_KEY: test-jwt-secret-key
+          BACKEND_URL: http://localhost:5000

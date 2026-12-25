@@ -17,6 +17,7 @@ class User(Base):
     bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    feed_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 订阅动态已读时间（红点判定）
 
     videos: Mapped[list["Video"]] = relationship("Video", back_populates="author_rel", lazy="select")
 
@@ -38,6 +39,25 @@ class User(Base):
         }
 
 
+class Category(Base):
+    __tablename__ = "categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    slug: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+    videos: Mapped[list["Video"]] = relationship("Video", back_populates="category_rel")
+
+    def to_dict(self):
+        return {
+            "id": self.id, "name": self.name, "slug": self.slug,
+            "description": self.description,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class Video(Base):
     __tablename__ = "videos"
 
@@ -52,15 +72,19 @@ class Video(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     view_count: Mapped[int] = mapped_column(Integer, default=0)
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    category_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
     source_url: Mapped[str | None] = mapped_column(Text)
     page_url: Mapped[str | None] = mapped_column(Text)
     http_headers: Mapped[str | None] = mapped_column(Text)  # JSON，存抓取时的请求头
-    is_scraped: Mapped[bool] = mapped_column(Boolean, default=False)
     hls_ready: Mapped[bool] = mapped_column(Boolean, default=False)
+    transcode_progress: Mapped[int] = mapped_column(Integer, default=0)  # 转码进度 0-100（成功=100）
+    width: Mapped[int] = mapped_column(Integer, default=0)  # 已按旋转元数据修正
+    height: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
     author_rel: Mapped["User"] = relationship("User", back_populates="videos")
+    category_rel: Mapped["Category | None"] = relationship("Category", back_populates="videos")
 
     __table_args__ = (
         Index("ix_video_title_trgm", "title", postgresql_using="gin",
@@ -68,12 +92,11 @@ class Video(Base):
         Index("ix_video_tags_trgm", "tags", postgresql_using="gin",
               postgresql_ops={"tags": "gin_trgm_ops"}),
         Index("ix_video_status_created", "status", "created_at"),
+        Index("ix_video_status_view_count", "status", "view_count"),
     )
 
     def to_dict(self):
-        if self.is_scraped and self.source_url:
-            play_url = self.source_url  # 外链视频直接用源 URL（经 proxy 播放）
-        elif self.hls_ready:
+        if self.hls_ready:
             play_url = f"/api/video/hls/{self.id}/index.m3u8"
         else:
             play_url = f"/api/video/file/{self.id}"
@@ -86,11 +109,17 @@ class Video(Base):
             "status": self.status, "view_count": self.view_count,
             "user_id": self.user_id,
             "author": self.author_rel.username if self.author_rel else None,
+            "category_id": self.category_id,
+            "category": self.category_rel.slug if self.category_rel else None,
+            "category_name": self.category_rel.name if self.category_rel else None,
             "source_url": self.source_url,
             "video_url": play_url,
-            "page_url": self.page_url, "is_scraped": self.is_scraped,
-            "http_headers": self.http_headers,
+            "page_url": self.page_url,
             "hls_ready": self.hls_ready,
+            "transcode_progress": self.transcode_progress,
+            "width": self.width, "height": self.height,
+            "orientation": ("portrait" if self.height > self.width
+                            else "landscape" if self.width > 0 else None),
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -113,6 +142,7 @@ class WatchHistory(Base):
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     video_id: Mapped[int] = mapped_column(Integer, ForeignKey("videos.id"), nullable=False, index=True)
     watched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+    progress_seconds: Mapped[int] = mapped_column(Integer, default=0)  # 观看进度（秒），看完后归零
 
     video: Mapped["Video"] = relationship("Video", lazy="select")
 
@@ -146,6 +176,74 @@ class Follow(Base):
     __table_args__ = (UniqueConstraint("follower_id", "followed_id", name="uq_follow"),)
 
 
+class Comment(Base):
+    __tablename__ = "comments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    video_id: Mapped[int] = mapped_column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    parent_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("comments.id", ondelete="CASCADE"), nullable=True, index=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+    author_rel: Mapped["User"] = relationship("User")
+    video_rel: Mapped["Video"] = relationship("Video")
+
+    __table_args__ = (Index("ix_comment_video_created", "video_id", "created_at"),)
+
+    def to_dict(self):
+        return {
+            "id": self.id, "video_id": self.video_id, "user_id": self.user_id,
+            "parent_id": self.parent_id,
+            "author": self.author_rel.username if self.author_rel else "已注销",
+            "content": self.content,
+            "is_deleted": self.is_deleted,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class Report(Base):
+    __tablename__ = "reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    video_id: Mapped[int] = mapped_column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    reporter_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(String(50), nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending/resolved/dismissed
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolver_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+
+    video_rel: Mapped["Video"] = relationship("Video")
+    reporter_rel: Mapped["User"] = relationship("User", foreign_keys=[reporter_id])
+
+    def to_dict(self):
+        return {
+            "id": self.id, "video_id": self.video_id,
+            "video_title": self.video_rel.title if self.video_rel else None,
+            "video_status": self.video_rel.status if self.video_rel else None,
+            "reporter": self.reporter_rel.username if self.reporter_rel else None,
+            "reason": self.reason, "detail": self.detail,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+        }
+
+
+class VideoFingerprint(Base):
+    __tablename__ = "video_fingerprints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    video_id: Mapped[int] = mapped_column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)  # 采样点：时长百分比（5/25/50/75/95）
+    phash: Mapped[str] = mapped_column(String(16), nullable=False)  # 64 位 dHash 的 hex
+    banned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+    __table_args__ = (UniqueConstraint("video_id", "position", name="uq_fp_video_position"),)
+
+
 class ScrapedVideoInfo(Base):
     __tablename__ = "scraped_videos"
 
@@ -166,3 +264,4 @@ class ScrapedVideoInfo(Base):
     local_filename: Mapped[str | None] = mapped_column(String(255))
     is_m3u8: Mapped[bool] = mapped_column(Boolean, default=False)
     video_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resolution: Mapped[str | None] = mapped_column(String(20))  # 如 "1920x1080"

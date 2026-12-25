@@ -2,10 +2,12 @@ import VideoList from "@/components/VideoList";
 import { serverFetch } from "@/lib/server-api";
 import type { Video } from "@/types";
 
-async function getInitialVideos() {
+async function getInitialVideos(sort: string) {
 	try {
 		const res = await serverFetch(
-			"/api/video/list?page=1&per_page=12&sort=newest",
+			sort === "hot"
+				? "/api/video/hot?page=1&per_page=12&window=24h"
+				: `/api/video/list?page=1&per_page=12&sort=${sort === "popular" ? "popular" : "newest"}`,
 		);
 		if (!res.ok) return { videos: [], tags: [], hasMore: false };
 		const data = await res.json();
@@ -21,8 +23,13 @@ async function getInitialVideos() {
 
 export const metadata = { title: "首页 - 视频平台" };
 
-export default async function Home() {
-	const { videos, tags, hasMore } = await getInitialVideos();
+export default async function Home({
+	searchParams,
+}: {
+	searchParams: Promise<{ sort?: string }>;
+}) {
+	const { sort } = await searchParams;
+	const { videos, tags, hasMore } = await getInitialVideos(sort || "newest");
 
 	return (
 		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f]">

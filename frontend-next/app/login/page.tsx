@@ -1,25 +1,29 @@
 "use client";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 
-export default function Login() {
+function LoginInner() {
 	const [form, setForm] = useState({ username: "", password: "" });
 	const [error, setError] = useState("");
 	const [loading, setLoading] = useState(false);
+	const [showPwd, setShowPwd] = useState(false);
 	const { login, isAuthenticated } = useAuth();
 	const router = useRouter();
+	const searchParams = useSearchParams();
+	// 登录后回到来源页（如评论/收藏入口带来的 returnTo）
+	const returnTo = searchParams.get("returnTo") || "/";
 
 	useEffect(() => {
-		if (isAuthenticated) router.replace("/");
-	}, [isAuthenticated, router]);
+		if (isAuthenticated) router.replace(returnTo);
+	}, [isAuthenticated, returnTo, router]);
 
 	const handleSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
 		setLoading(true);
 		const res = await login(form.username, form.password);
-		if (res.success) router.replace("/");
+		if (res.success) router.replace(returnTo);
 		else {
 			setError(res.error ?? "登录失败");
 			setLoading(false);
@@ -65,9 +69,10 @@ export default function Login() {
 						<input
 							type="text"
 							required
+							autoComplete="username"
 							value={form.username}
 							onChange={(e) => setForm({ ...form, username: e.target.value })}
-							className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500"
+							className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 dark:placeholder-gray-500"
 							placeholder="请输入用户名或邮箱"
 						/>
 					</div>
@@ -75,14 +80,24 @@ export default function Login() {
 						<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
 							密码
 						</label>
-						<input
-							type="password"
-							required
-							value={form.password}
-							onChange={(e) => setForm({ ...form, password: e.target.value })}
-							className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500"
-							placeholder="请输入密码"
-						/>
+						<div className="relative">
+							<input
+								type={showPwd ? "text" : "password"}
+								required
+								autoComplete="current-password"
+								value={form.password}
+								onChange={(e) => setForm({ ...form, password: e.target.value })}
+								className="w-full px-3 py-2.5 pr-12 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 dark:placeholder-gray-500"
+								placeholder="请输入密码"
+							/>
+							<button
+								type="button"
+								onClick={() => setShowPwd((v) => !v)}
+								className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+							>
+								{showPwd ? "隐藏" : "显示"}
+							</button>
+						</div>
 					</div>
 					<button
 						type="submit"
@@ -102,5 +117,13 @@ export default function Login() {
 				</form>
 			</div>
 		</div>
+	);
+}
+
+export default function Login() {
+	return (
+		<Suspense>
+			<LoginInner />
+		</Suspense>
 	);
 }

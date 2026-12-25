@@ -1,6 +1,6 @@
 """视频上传"""
 
-import uuid, asyncio, hashlib, time as _time
+import uuid, asyncio, hashlib
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +11,7 @@ from app.logger import logger
 from config import settings
 from app.routes.video.helpers import (
     _ext, _check_video_magic, _check_image_magic,
-    _get_duration, _extract_cover, _upload_cache,
+    _probe_media, _extract_cover, _upload_cache,
 )
 
 router = APIRouter(tags=["video"])
@@ -20,7 +20,8 @@ router = APIRouter(tags=["video"])
 @router.post("/upload", status_code=201)
 async def upload_video(
     title: str = Form(..., max_length=255), description: str = Form("", max_length=5000),
-    tags: str = Form(""), video: UploadFile = File(...),
+    tags: str = Form(""), category: str = Form(""),
+    video: UploadFile = File(...),
     cover: Optional[UploadFile] = File(None),
     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
 ):
@@ -55,21 +56,9 @@ async def upload_video(
             video_path.unlink()
         raise HTTPException(500, "上传失败")
 
-    # ffprobe 二次校验：确认是合法视频文件
-    try:
-        import subprocess as _sp
-        result = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: _sp.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(video_path)],
-                capture_output=True, text=True, timeout=15,
-            )
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            video_path.unlink()
-            raise HTTPException(400, "无效的视频文件")
-    except HTTPException:
-        raise
-    except Exception:
+    # ffprobe 二次校验 + 一次取齐 时长/宽高（宽高按旋转元数据修正，供横竖屏分类）
+    width, height, duration = await _probe_media(video_path)
+    if not width or not height:
         video_path.unlink()
         raise HTTPException(400, "无效的视频文件")
 
@@ -80,6 +69,33 @@ async def upload_video(
         video_path.unlink()
         raise HTTPException(429, "请勿重复提交，5 分钟内已上传相同文件")
     _upload_cache[dedup_key] = True
+
+    # 感知哈希去重：与站内视频比对，拦截重复内容与已下架内容（提取失败则跳过，不阻断上传）
+    try:
+        from app.fingerprints import analyze_upload
+        verdict, fingerprints = await analyze_upload(db, str(video_path), duration)
+    except Exception as e:
+        logger.warning("fingerprint_skip", error=str(e))
+        verdict, fingerprints = None, []
+    if verdict == "banned":
+        video_path.unlink()
+        raise HTTPException(409, "该视频内容因违规已被平台下架，禁止再次上传")
+    if verdict == "duplicate":
+        video_path.unlink()
+        raise HTTPException(409, "检测到与站内已有视频内容高度重复，请勿重复上传")
+
+    # 分类校验：不存在则 400（提前于封面生成，失败无需清理封面文件）
+    category_id = None
+    if category.strip():
+        from app.models import Category
+        from sqlalchemy import select as sa_select
+        cat = (await db.execute(
+            sa_select(Category).where(Category.slug == category.strip())
+        )).scalar_one_or_none()
+        if not cat:
+            video_path.unlink()
+            raise HTTPException(400, "分类不存在")
+        category_id = cat.id
 
     cover_content = None
     if cover and cover.filename:
@@ -99,21 +115,24 @@ async def upload_video(
         cover_filename = f"cover_{uuid.uuid4().hex}.{_ext(cover.filename)}"
         async with aiofiles.open(settings.UPLOAD_FOLDER / cover_filename, "wb") as f:
             await f.write(cover_content)
-        duration = await _get_duration(video_path)
     else:
         auto_cover = f"cover_{uuid.uuid4().hex}.jpg"
-        duration, cover_ok = await asyncio.gather(
-            _get_duration(video_path),
-            _extract_cover(video_path, auto_cover),
-        )
+        cover_ok = await _extract_cover(video_path, auto_cover)
         if cover_ok:
             cover_filename = auto_cover
 
     try:
         record = Video(title=title.strip(), description=description.strip(), tags=tags.strip(),
                        filename=filename, cover_image=cover_filename, file_size=total,
-                       duration=duration, user_id=user.id, status="pending")
+                       duration=duration, user_id=user.id, status="pending",
+                       category_id=category_id, width=width, height=height)
         db.add(record)
+        await db.flush()  # 拿到 record.id，供指纹入库
+        if fingerprints:
+            from app.models import VideoFingerprint
+            for pos, h in fingerprints:
+                db.add(VideoFingerprint(video_id=record.id, position=pos,
+                                        phash=f"{h:016x}"))
         await db.commit()
         await db.refresh(record)
     except Exception:
@@ -124,7 +143,6 @@ async def upload_video(
                     p.unlink()
         raise HTTPException(500, "上传失败，请重试")
 
-    from app.tasks import transcode_hls
-    task = asyncio.create_task(transcode_hls(record.id, str(settings.UPLOAD_FOLDER / filename)))
-    task.add_done_callback(lambda t: logger.warning("transcode_task_failed", error=str(t.exception())) if t.exception() else None)
+    from app.task_queue import enqueue
+    await enqueue("transcode_hls", record.id, str(settings.UPLOAD_FOLDER / filename))
     return {"message": "Video uploaded successfully. Awaiting admin approval.", "video": record.to_dict()}

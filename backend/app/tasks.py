@@ -1,100 +1,188 @@
-"""后台任务定义（转码、下载、URL 刷新）"""
+"""后台任务定义（转码、下载）——由 ARQ Worker 执行"""
 
 import asyncio
 import json
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from app.logger import logger
-from app.routes.video.helpers import get_ffmpeg_exe
+from app.routes.video.helpers import get_ffmpeg_exe, get_ffprobe_exe
 from config import settings
 
 
+async def _probe(src_path: str) -> dict:
+    """用 ffprobe 检测流编码与整体码率；失败返回空 dict"""
+    def _run():
+        try:
+            r = subprocess.run(
+                [get_ffprobe_exe(), "-v", "quiet", "-print_format", "json",
+                 "-show_streams", "-show_format", src_path],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r.returncode != 0 or not r.stdout.strip():
+                return {}
+            return json.loads(r.stdout)
+        except Exception as e:
+            logger.warning("ffprobe_failed", src=src_path, error=str(e))
+            return {}
+
+    return await asyncio.get_running_loop().run_in_executor(None, _run)
+
+
+async def build_hls(src_path: str, hls_dir: Path, progress_cb=None) -> bool:
+    """把视频切片为单码率 HLS（保持原始分辨率）。
+
+    策略：
+    - 视频 h264 且音频 aac（或无音频）→ `-c copy` 直通，不损耗画质
+    - 视频 h264 但音频非 aac → 视频直通，音频重编码为 aac
+    - 其他编码（H.265/VP9/AV1 等）→ 重编码为 h264，码率尽量对齐源
+
+    progress_cb(pct) 可选：传入时用 `-progress pipe:1` 解析 out_time_ms
+    实时上报进度（0-99），供转码任务写库展示。
+    """
+    info = await _probe(src_path)
+    streams = info.get("streams", [])
+    vcodecs = {s.get("codec_name", "").lower() for s in streams if s.get("codec_type") == "video"}
+    acodecs = {s.get("codec_name", "").lower() for s in streams if s.get("codec_type") == "audio"}
+
+    video_h264 = bool(vcodecs) and vcodecs <= {"h264"}
+    audio_ok = not acodecs or acodecs <= {"aac"}  # 无音轨也视为可直通
+
+    if video_h264 and audio_ok:
+        codec_args = ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]
+    elif video_h264:
+        codec_args = ["-map", "0:v:0", "-map", "0:a:0?",
+                      "-c:v", "copy", "-c:a", "aac", "-b:a", "128k"]
+    else:
+        # 重编码为浏览器可播的 h264；分辨率不变，码率对齐源（缺失则用 CRF 23）
+        codec_args = ["-map", "0:v:0", "-map", "0:a:0?",
+                      "-c:v", "libx264", "-preset", "veryfast"]
+        bit_rate = str(info.get("format", {}).get("bit_rate") or "")
+        if bit_rate.isdigit() and int(bit_rate) > 0:
+            codec_args += ["-b:v", str(int(int(bit_rate) * 0.9)),
+                           "-maxrate", bit_rate, "-bufsize", str(int(bit_rate) * 2)]
+        else:
+            codec_args += ["-crf", "23"]
+        codec_args += ["-c:a", "aac", "-b:a", "128k"]
+
+    m3u8_path = hls_dir / "index.m3u8"
+    hls_dir.mkdir(parents=True, exist_ok=True)
+    base_cmd = [
+        get_ffmpeg_exe(), "-y", "-i", src_path, *codec_args,
+        "-start_number", "0", "-hls_time", "10", "-hls_list_size", "0",
+        "-hls_segment_filename", str(hls_dir / "seg%03d.ts"),
+        "-f", "hls",
+    ]
+
+    loop = asyncio.get_running_loop()
+    ok = False
+    try:
+        if progress_cb is None:
+            def _run():
+                return subprocess.run(
+                    [*base_cmd, str(m3u8_path)], capture_output=True, timeout=1200)
+            result = await loop.run_in_executor(None, _run)
+            ok = result.returncode == 0
+            if not ok:
+                stderr_tail = (result.stderr or b"").decode(errors="replace")[-500:]
+                logger.warning("hls_build_failed", src=src_path, stderr=stderr_tail)
+        else:
+            dur = float(info.get("format", {}).get("duration") or 0)
+            def _run_progress():
+                # stderr 落临时文件便于失败时取尾部；stdout 只承载 -progress 键值对
+                with tempfile.NamedTemporaryFile(mode="w", delete=False,
+                                                 suffix=".stderr") as errf:
+                    err_path = errf.name
+                proc = subprocess.Popen(
+                    [*base_cmd, "-progress", "pipe:1", str(m3u8_path)],
+                    stdout=subprocess.PIPE, stderr=open(err_path, "w"),
+                    text=True, errors="replace")
+                for line in proc.stdout:
+                    if line.startswith("out_time_ms="):
+                        try:
+                            secs = int(line.split("=", 1)[1].strip()) / 1e6
+                            if dur > 0 and secs > 0:
+                                progress_cb(min(99, int(secs / dur * 100)))
+                        except ValueError:
+                            continue
+                proc.wait()
+                rc = proc.returncode
+                if rc != 0:
+                    with open(err_path, errors="replace") as f:
+                        tail = f.read()[-500:]
+                    logger.warning("hls_build_failed", src=src_path, rc=rc,
+                                   stderr=tail)
+                Path(err_path).unlink(missing_ok=True)
+                return rc
+            rc = await loop.run_in_executor(None, _run_progress)
+            ok = rc == 0
+    except Exception as e:
+        logger.error("hls_build_error", src=src_path, error=str(e))
+        ok = False
+
+    if not ok:
+        shutil.rmtree(hls_dir, ignore_errors=True)
+    return ok
+
+
 async def transcode_hls(video_id: int, src_path: str):
-    """后台将视频转码为 HLS"""
+    """后台将上传视频转码为 HLS（单码率，原始分辨率）"""
     from app.database import AsyncSessionLocal
     from sqlalchemy import update
     from app.models import Video
 
+    # 排队期间被下架/拒绝的视频直接跳过（文件已被清理，转码只会产生孤儿切片）
+    async with AsyncSessionLocal() as db:
+        video = await db.get(Video, video_id)
+        if not video or video.status == "rejected":
+            logger.info("transcode_skipped_rejected", video_id=video_id)
+            return
+
     hls_dir = settings.UPLOAD_FOLDER / "hls" / str(video_id)
     hls_dir.mkdir(parents=True, exist_ok=True)
-    m3u8_path = hls_dir / "index.m3u8"
 
-    is_mp4 = src_path.lower().endswith(".mp4")
-    codec_args = (
-        ["-c", "copy"]
-        if is_mp4
-        else ["-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart"]
-    )
-
+    # 进度上报：ffmpeg 线程 → 事件循环，节流（≥2s 且进度递增）写库
     loop = asyncio.get_running_loop()
+    last_pct = 0
+    last_at = 0.0
 
-    def _run():
-        return subprocess.run(
-            [
-                get_ffmpeg_exe(),
-                "-y",
-                "-i",
-                src_path,
-                *codec_args,
-                "-start_number",
-                "0",
-                "-hls_time",
-                "10",
-                "-hls_list_size",
-                "0",
-                "-hls_segment_filename",
-                str(hls_dir / "seg%03d.ts"),
-                "-f",
-                "hls",
-                str(m3u8_path),
-            ],
-            capture_output=True,
-            timeout=600,
-        )
+    async def _set_progress(pct: int):
+        nonlocal last_pct, last_at
+        now = time.monotonic()
+        if pct <= last_pct or now - last_at < 2.0:
+            return
+        last_pct, last_at = pct, now
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(Video).where(Video.id == video_id)
+                .values(transcode_progress=pct))
+            await db.commit()
 
-    try:
-        result = await loop.run_in_executor(None, _run)
-        ok = result.returncode == 0
-    except Exception as e:
-        logger.error("hls_transcode_error", video_id=video_id, error=str(e))
-        ok = False
+    def _cb(pct: int):
+        asyncio.run_coroutine_threadsafe(_set_progress(pct), loop)
+
+    ok = await build_hls(src_path, hls_dir, progress_cb=_cb)
 
     async with AsyncSessionLocal() as db:
-        await db.execute(update(Video).where(Video.id == video_id).values(hls_ready=ok))
+        # 转码期间被拒绝 → 丢弃切片
+        video = await db.get(Video, video_id)
+        if video and video.status == "rejected":
+            if hls_dir.exists():
+                shutil.rmtree(hls_dir, ignore_errors=True)
+            logger.info("transcode_discarded_rejected", video_id=video_id)
+            return
+        await db.execute(update(Video).where(Video.id == video_id)
+                         .values(hls_ready=ok,
+                                 transcode_progress=100 if ok else 0))
         await db.commit()
 
     if ok:
         logger.info("hls_ready", video_id=video_id)
     else:
         logger.warning("hls_transcode_failed", video_id=video_id)
-
-
-async def refresh_video_url(video_id: int, page_url: str):
-    """后台刷新抓取视频的播放地址"""
-    if not page_url:
-        return
-
-    from app.database import AsyncSessionLocal
-    from sqlalchemy import update
-    from app.models import Video
-    from app.routes.video import _get_fresh_url
-
-    new_url, new_headers = await _get_fresh_url(page_url)
-    if new_url:
-        async with AsyncSessionLocal() as db:
-            await db.execute(
-                update(Video)
-                .where(Video.id == video_id)
-                .values(
-                    source_url=new_url,
-                    http_headers=json.dumps(new_headers) if new_headers else None,
-                )
-            )
-            await db.commit()
-    else:
-        logger.warning("url_refresh_failed", video_id=video_id)
 
 
 async def download_scraped_video(scraped_id: int, source_url: str):

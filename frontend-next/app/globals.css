@@ -12,16 +12,16 @@ input[type="radio"] {
 }
 
 @theme {
-  --color-primary-50: #fff1f2;
-  --color-primary-100: #ffe4e6;
-  --color-primary-200: #fecdd3;
-  --color-primary-300: #fda4af;
-  --color-primary-400: #fb7185;
-  --color-primary-500: #f43f5e;
-  --color-primary-600: #e11d48;
-  --color-primary-700: #be123c;
-  --color-primary-800: #9f1239;
-  --color-primary-900: #881337;
+	--color-primary-50: #fff1f2;
+	--color-primary-100: #ffe4e6;
+	--color-primary-200: #fecdd3;
+	--color-primary-300: #fda4af;
+	--color-primary-400: #fb7185;
+	--color-primary-500: #f43f5e;
+	--color-primary-600: #e11d48;
+	--color-primary-700: #be123c;
+	--color-primary-800: #9f1239;
+	--color-primary-900: #881337;
 }
 
 body {
@@ -54,4 +54,33 @@ body {
 }
 .scrollbar-none::-webkit-scrollbar {
 	display: none;
+}
+
+/* 细滚动条：跟随明暗主题，悬停加深（Firefox 用 scrollbar-color，WebKit 用伪元素） */
+.scrollbar-thin {
+	scrollbar-width: thin;
+	scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+.dark .scrollbar-thin {
+	scrollbar-color: rgba(100, 116, 139, 0.45) transparent;
+}
+.scrollbar-thin::-webkit-scrollbar {
+	width: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+	background: transparent;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+	background: rgba(148, 163, 184, 0.35);
+	border-radius: 9999px;
+	transition: background 0.2s;
+}
+.dark .scrollbar-thin::-webkit-scrollbar-thumb {
+	background: rgba(100, 116, 139, 0.45);
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+	background: rgba(100, 116, 139, 0.8);
+}
+.dark .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+	background: rgba(148, 163, 184, 0.7);
 }

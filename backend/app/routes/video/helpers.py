@@ -1,7 +1,9 @@
 """视频模块共享工具函数（被 routes/video 子模块、admin、tasks 导入）"""
 
 import shutil
+import socket
 import re, asyncio, json, time, hashlib
+from urllib.parse import urlparse
 from app.logger import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
@@ -45,6 +47,13 @@ def get_ffmpeg_exe() -> str:
     exe = shutil.which("ffmpeg")
     if not exe:
         raise RuntimeError("ffmpeg 未找到，请安装 ffmpeg 并确保其在 PATH 中")
+    return exe
+
+
+def get_ffprobe_exe() -> str:
+    exe = shutil.which("ffprobe")
+    if not exe:
+        raise RuntimeError("ffprobe 未找到，请安装 ffmpeg 并确保其在 PATH 中")
     return exe
 
 
@@ -96,6 +105,68 @@ async def _get_duration(path) -> int:
         return 0
 
 
+def _apply_rotation(width: int, height: int, rotation: float) -> tuple[int, int]:
+    """手机竖屏视频常以横屏编码 + rotate=90/-90 元数据存储：旋转 ±90/270 时交换宽高。
+    纯函数便于单测。"""
+    rot = (rotation or 0) % 360
+    if rot in (90, 270):
+        return height, width
+    return width, height
+
+
+def _rotation_from_stream(stream: dict) -> float:
+    """从 ffprobe 视频流里提取旋转角度：优先容器标签 tags.rotate（手机直拍文件的常见形式），
+    其次 side_data_list 的 Display Matrix rotation。纯函数便于单测。"""
+    tags = stream.get("tags") or {}
+    rotate = tags.get("rotate") or tags.get("rotation")
+    if rotate is not None:
+        try:
+            return float(str(rotate).replace("°", ""))
+        except ValueError:
+            pass
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            try:
+                return float(sd["rotation"])
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
+async def _probe_media(path) -> tuple[int, int, int]:
+    """ffprobe 一次取齐 (width, height, duration_seconds)；宽高已按旋转元数据修正。
+    失败返回 (0, 0, 0)。"""
+    import subprocess as _subprocess
+    loop = asyncio.get_running_loop()
+
+    def _run():
+        r = _subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_streams", "-show_format", str(path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return 0, 0, 0
+        data = json.loads(r.stdout)
+        width = height = 0
+        for s in data.get("streams", []):
+            if s.get("codec_type") == "video" and s.get("width"):
+                width, height = int(s["width"]), int(s["height"])
+                width, height = _apply_rotation(
+                    width, height, _rotation_from_stream(s))
+                break
+        try:
+            duration = int(float(data.get("format", {}).get("duration") or 0))
+        except (TypeError, ValueError):
+            duration = 0
+        return width, height, duration
+
+    try:
+        return await loop.run_in_executor(None, _run)
+    except Exception:
+        return 0, 0, 0
+
+
 async def _extract_cover(video_path, cover_filename) -> bool:
     try:
         import subprocess
@@ -130,30 +201,23 @@ async def _delete_video_files(video: Video):
 
 
 async def _delete_video(db: AsyncSession, video: Video):
-    """删除视频：本地文件 + scraped记录 + watch_history + 数据库记录"""
+    """删除视频：本地文件 + scraped记录 + watch_history + 指纹 + 数据库记录"""
     from sqlalchemy import delete as sa_delete
-    from app.models import ScrapedVideoInfo, WatchHistory, Favorite
+    from app.models import ScrapedVideoInfo, WatchHistory, Favorite, VideoFingerprint
     await _delete_video_files(video)
     await db.execute(sa_delete(ScrapedVideoInfo).where(ScrapedVideoInfo.video_id == video.id))
     if video.page_url:
         await db.execute(sa_delete(ScrapedVideoInfo).where(ScrapedVideoInfo.source_url == video.page_url))
     await db.execute(sa_delete(WatchHistory).where(WatchHistory.video_id == video.id))
     await db.execute(sa_delete(Favorite).where(Favorite.video_id == video.id))
+    await db.execute(sa_delete(VideoFingerprint).where(VideoFingerprint.video_id == video.id))
     await db.delete(video)
-
-
-async def _check_url(url):
-    try:
-        async with _get_session().head(url, timeout=aiohttp.ClientTimeout(total=5), ssl=False) as r:
-            return r.status < 400
-    except Exception as e:
-        logger.warning("check_url_failed", url=url[:120], error=str(e))
-        return False
 
 
 def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = None):
     """共享的 yt-dlp 信息提取（同步函数，需在线程池中运行）。
-    返回 (title, cover_url, duration, video_url, http_headers, is_m3u8) 元组。
+    返回 (title, cover_url, duration, video_url, http_headers, is_m3u8, resolution) 元组；
+    resolution 形如 "1920x1080"，无法获取时为 None。
     """
     import yt_dlp
     ydl_opts = {
@@ -186,39 +250,25 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
     if video_url.endswith(".m3u") and not video_url.endswith(".m3u8"):
         video_url += "8"
 
-    http_headers = dict(best.get("http_headers") or {})
+    width = best.get("width")
+    height = best.get("height")
+    resolution = f"{width}x{height}" if width and height else None
+
+    http_headers = _sanitize_http_headers(best.get("http_headers") or {})
     if url not in http_headers.get("Referer", ""):
         http_headers["Referer"] = url
 
-    return title, cover_url, duration, video_url, http_headers, bool(m3u8)
+    return title, cover_url, duration, video_url, http_headers, bool(m3u8), resolution
 
 
-async def _get_fresh_url(page_url: str) -> tuple[str, dict]:
-    """返回 (video_url, http_headers) —— 用于 URL 刷新"""
-    if not page_url:
-        return "", {}
-    try:
-        _, _, _, url, headers, _ = await asyncio.get_running_loop().run_in_executor(
-            None, _ydlp_extract, page_url,
-        )
-        return url, headers
-    except Exception:
-        return "", {}
+# 入库/返回前端前只保留这几种请求头，剥离 Cookie/Authorization 等敏感信息
+_SAFE_HEADER_KEYS = {"referer", "user-agent", "origin"}
 
 
-async def _refresh_url_bg(video_id, page_url):
-    try:
-        from app.database import AsyncSessionLocal
-        new_url, new_headers = await _get_fresh_url(page_url)
-        if new_url:
-            async with AsyncSessionLocal() as db:
-                await db.execute(update(Video).where(Video.id == video_id).values(
-                    source_url=new_url,
-                    http_headers=json.dumps(new_headers) if new_headers else None,
-                ))
-                await db.commit()
-    except Exception as e:
-        logger.warning("url_refresh_failed", video_id=video_id, error=str(e))
+def _sanitize_http_headers(headers: dict) -> dict:
+    """只保留 Referer/User-Agent/Origin，丢弃 Cookie、Authorization 等凭证类请求头"""
+    return {k: v for k, v in (headers or {}).items()
+            if k.lower() in _SAFE_HEADER_KEYS and isinstance(v, str)}
 
 
 import ipaddress
@@ -235,6 +285,88 @@ def _is_private_ip(hostname: str) -> bool:
         return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
     except ValueError:
         return False
+
+
+async def _resolve_public_only(hostname: str) -> bool:
+    """DNS 解析后逐一校验 IP，全部为公网地址才放行（防 DNS 重绑定指向内网）"""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            hostname, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    ips = {info[4][0] for info in infos}
+    if not ips:
+        return False
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip.split("%", 1)[0])
+        except ValueError:
+            return False
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_unspecified or addr.is_multicast):
+            return False
+    return True
+
+
+async def _validate_public_http_url(url: str) -> tuple[bool, str]:
+    """校验用户提交的 URL：仅允许 http/https、hostname 存在、DNS 解析全部为公网 IP。
+    返回 (是否通过, 失败原因)。用于抓取/封面下载/代理等所有外发请求入口的 SSRF 防护。"""
+    if not url:
+        return False, "URL 不能为空"
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False, "URL 格式无效"
+    if parsed.scheme not in ("http", "https"):
+        return False, f"不支持的协议: {parsed.scheme or '(空)'}，仅允许 http/https"
+    if not parsed.hostname:
+        return False, "URL 缺少主机名"
+    if not await _resolve_public_only(parsed.hostname):
+        return False, "目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）"
+    return True, ""
+
+
+# ── /proxy 域名白名单 ──
+# 入口域名：来自 DB 中 Video.source_url，60s 刷新
+_allowed_hosts: set[str] = set()
+_allowed_hosts_at: float = 0.0
+_ALLOWED_HOSTS_TTL = 60.0
+
+# 分段域名：白名单清单文件中引用的 CDN 域名（如 m3u8 内的分片域名），1h TTL
+_segment_hosts = cachetools.TTLCache(maxsize=2000, ttl=3600)
+
+
+async def _get_allowed_hosts(db: AsyncSession) -> set[str]:
+    global _allowed_hosts, _allowed_hosts_at
+    now = time.monotonic()
+    if now - _allowed_hosts_at > _ALLOWED_HOSTS_TTL:
+        try:
+            # 白名单数据源：管理端抓取清单的源 URL（Video.source_url 已无写入方）
+            from app.models import ScrapedVideoInfo
+            rows = (await db.execute(
+                select(ScrapedVideoInfo.source_url).where(ScrapedVideoInfo.source_url.isnot(None))
+            )).scalars().all()
+            hosts = set()
+            for u in rows:
+                try:
+                    h = urlparse(u).hostname
+                    if h:
+                        hosts.add(h.lower().rstrip("."))
+                except Exception:
+                    continue
+            _allowed_hosts = hosts
+            _allowed_hosts_at = now
+        except Exception as e:
+            logger.warning("allowed_hosts_refresh_failed", error=str(e))
+    return _allowed_hosts
+
+
+def _is_allowed_proxy_host(host: str) -> bool:
+    """域名是否在白名单（入口域名或清单内引用的分段域名）内"""
+    if host in _allowed_hosts or host in _segment_hosts:
+        return True
+    # 子域名场景：cdn.example.com 允许 example.com 白名单通过
+    return any(host == h or host.endswith("." + h) for h in _allowed_hosts)
 
 # 未登录用户播放量去重：{(ip, video_id): timestamp}，1 小时 TTL，自动淘汰
 _ip_view_cache = cachetools.TTLCache(maxsize=10000, ttl=3600)

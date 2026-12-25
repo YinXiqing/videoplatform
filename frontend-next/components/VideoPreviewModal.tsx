@@ -2,13 +2,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import api from "@/lib/api";
+import { loadHls } from "@/lib/hls";
 import type { Video } from "@/types";
-
-declare global {
-	interface Window {
-		Hls: any;
-	}
-}
 
 interface Props {
 	video: Video;
@@ -19,33 +14,49 @@ interface Props {
 export default function VideoPreviewModal({ video, onClose, actions }: Props) {
 	const videoRef = useRef<HTMLVideoElement>(null);
 	const hlsRef = useRef<any>(null);
+	const unmutedRef = useRef(false);
 	const [error, setError] = useState(false);
+	const [retryKey, setRetryKey] = useState(0);
+
+	// 自动播放需静音；用户首次与播放器交互时取消静音
+	const unmuteOnce = () => {
+		const el = videoRef.current;
+		if (el && !unmutedRef.current) {
+			unmutedRef.current = true;
+			el.muted = false;
+		}
+	};
 
 	useEffect(() => {
 		document.body.style.overflow = "hidden";
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === "Escape") onClose();
+		};
+		document.addEventListener("keydown", onKey);
 		return () => {
 			document.body.style.overflow = "";
+			document.removeEventListener("keydown", onKey);
 		};
-	}, []);
+	}, [onClose]);
 
 	useEffect(() => {
 		const el = videoRef.current;
 		if (!el) return;
+		let cancelled = false;
 
-		const initHls = (url: string) => {
-			if (window.Hls?.isSupported()) {
+		const initHls = (url: string, Hls: any) => {
+			if (cancelled) return;
+			if (Hls?.isSupported()) {
 				if (hlsRef.current) {
 					hlsRef.current.destroy();
 					hlsRef.current = null;
 				}
-				const hls = new window.Hls({ enableWorker: true });
+				const hls = new Hls({ enableWorker: true });
 				hlsRef.current = hls;
 				hls.loadSource(url);
 				hls.attachMedia(el);
-				hls.on(window.Hls.Events.MANIFEST_PARSED, () =>
-					el.play().catch(() => {}),
-				);
-				hls.on(window.Hls.Events.ERROR, (_: any, d: any) => {
+				hls.on(Hls.Events.MANIFEST_PARSED, () => el.play().catch(() => {}));
+				hls.on(Hls.Events.ERROR, (_: any, d: any) => {
 					if (d.fatal) setError(true);
 				});
 			} else if (el.canPlayType("application/vnd.apple.mpegurl")) {
@@ -56,25 +67,32 @@ export default function VideoPreviewModal({ video, onClose, actions }: Props) {
 
 		api
 			.get(`/video/stream/${video.id}`)
-			.then(({ data }) => {
+			.then(async ({ data }) => {
 				if (data.is_external) {
+					const Hls = await loadHls();
 					initHls(
 						`/api/video/proxy?url=${encodeURIComponent(data.video_url)}&referer=${encodeURIComponent(video.page_url || "")}`,
+						Hls,
 					);
 				} else if (data.is_hls) {
-					initHls(data.video_url);
+					const Hls = await loadHls();
+					initHls(data.video_url, Hls);
 				} else {
+					if (cancelled) return;
 					el.src = data.video_url;
 					el.play().catch(() => {});
 				}
 			})
-			.catch(() => setError(true));
+			.catch(() => {
+				if (!cancelled) setError(true);
+			});
 
 		return () => {
+			cancelled = true;
 			hlsRef.current?.destroy();
 			hlsRef.current = null;
 		};
-	}, [video.id, video.page_url]);
+	}, [video.id, video.page_url, retryKey]);
 
 	return (
 		<div
@@ -127,6 +145,7 @@ export default function VideoPreviewModal({ video, onClose, actions }: Props) {
 							<button
 								onClick={() => {
 									setError(false);
+									setRetryKey((k) => k + 1);
 								}}
 								className="text-xs text-primary-400 hover:underline"
 							>
@@ -140,6 +159,8 @@ export default function VideoPreviewModal({ video, onClose, actions }: Props) {
 							muted
 							className="w-full h-full object-contain"
 							crossOrigin="anonymous"
+							onPointerDown={unmuteOnce}
+							onKeyDown={unmuteOnce}
 						/>
 					)}
 				</div>

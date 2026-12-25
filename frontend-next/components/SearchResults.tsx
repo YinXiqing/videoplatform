@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import VideoCard from "@/components/VideoCard";
 import api from "@/lib/api";
@@ -16,6 +16,11 @@ const dur = (s: number) =>
 	s
 		? `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`
 		: "00:00";
+
+const SORTS = [
+	{ key: "newest", label: "最新" },
+	{ key: "popular", label: "最热" },
+];
 
 interface SearchResultsProps {
 	initialVideos: Video[];
@@ -37,15 +42,20 @@ function SearchResultsInner({
 	const [totalPages, setTotalPages] = useState(initialPages);
 	const [allTags, setAllTags] = useState<string[]>(initialTags);
 	const searchUrlParams = useSearchParams();
+	const router = useRouter();
 	const sortBy = searchUrlParams.get("sort") || "newest";
+	// 标签筛选与 URL 同步（刷新/分享不丢失），SSR 已按 tag 过滤首屏数据
+	const activeTag = searchUrlParams.get("tag") || "";
 	const [page, setPage] = useState(1);
-	const [activeTag, setActiveTag] = useState("");
 	const [loading, setLoading] = useState(false);
-	const initializedRef = useRef(false);
+	const [loadError, setLoadError] = useState(false);
+	const firstRenderRef = useRef(true);
+	const lastQueryRef = useRef(query);
 
 	const search = useCallback(
 		async (p: number, sort: string, tag: string) => {
 			setLoading(true);
+			setLoadError(false);
 			try {
 				const params: Record<string, any> = {
 					search: query,
@@ -67,6 +77,7 @@ function SearchResultsInner({
 				if (tagSet.size > 0)
 					setAllTags((prev) => [...new Set([...prev, ...tagSet])]);
 			} catch {
+				setLoadError(true);
 			} finally {
 				setLoading(false);
 			}
@@ -74,23 +85,79 @@ function SearchResultsInner({
 		[query],
 	);
 
+	// 单一请求入口：query 变化时重置并搜索；筛选/翻页变化时按需搜索；首帧用 SSR 数据跳过
 	useEffect(() => {
-		initializedRef.current = false;
-		setPage(1);
-		setActiveTag("");
-		// sortBy is read from URL searchParams in TagBar
-		search(1, "newest", "");
-		initializedRef.current = true;
-	}, [search]);
-
-	useEffect(() => {
-		if (!initializedRef.current) return;
+		const queryChanged = lastQueryRef.current !== query;
+		lastQueryRef.current = query;
+		if (queryChanged) {
+			setPage(1);
+			search(1, sortBy, "");
+			return;
+		}
+		if (firstRenderRef.current) {
+			firstRenderRef.current = false;
+			return;
+		}
 		search(page, sortBy, activeTag);
-	}, [sortBy, page, activeTag, search]);
+	}, [page, sortBy, activeTag, search, query]);
+
+	const setSort = (key: string) => {
+		const params = new URLSearchParams(searchUrlParams.toString());
+		if (key === "newest") params.delete("sort");
+		else params.set("sort", key);
+		router.push(`?${params.toString()}`);
+	};
+
+	const scrollTop = () => window.scrollTo({ top: 0 });
 
 	return (
 		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
 			<div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+				{/* 排序 + 标签筛选 */}
+				<div className="flex flex-wrap items-center gap-2 mb-6">
+					{SORTS.map((s) => (
+						<button
+							key={s.key}
+							type="button"
+							onClick={() => setSort(s.key)}
+							className={`px-3 py-1 rounded-full text-sm transition-colors ${
+								sortBy === s.key
+									? "bg-primary-600 text-white"
+									: "bg-white dark:bg-[#1f1f1f] text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-[#2a2a2a]"
+							}`}
+						>
+							{s.label}
+						</button>
+					))}
+					<span className="text-sm text-gray-400 dark:text-gray-500 ml-2">
+						「{query}」共 {total} 个结果
+					</span>
+				</div>
+				{allTags.length > 0 && (
+					<div className="flex flex-wrap items-center gap-2 mb-4">
+						{allTags.map((tag) => (
+							<button
+								key={tag}
+								type="button"
+								onClick={() => {
+									const params = new URLSearchParams(
+										searchUrlParams.toString(),
+									);
+									if (activeTag === tag) params.delete("tag");
+									else params.set("tag", tag);
+									router.push(`?${params.toString()}`);
+								}}
+								className={`px-2.5 py-0.5 rounded-full text-xs transition-colors ${
+									activeTag === tag
+										? "bg-primary-100 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300"
+										: "bg-gray-100 dark:bg-[#2a2a2a] text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-[#333]"
+								}`}
+							>
+								{tag}
+							</button>
+						))}
+					</div>
+				)}
 
 				{loading ? (
 					<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
@@ -106,6 +173,18 @@ function SearchResultsInner({
 								</div>
 							</div>
 						))}
+					</div>
+				) : loadError ? (
+					<div className="text-center py-16">
+						<h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">
+							搜索失败
+						</h3>
+						<button
+							onClick={() => search(page, sortBy, activeTag)}
+							className="bg-primary-600 text-white px-6 py-2 rounded-lg hover:bg-primary-700"
+						>
+							重试
+						</button>
 					</div>
 				) : videos.length > 0 ? (
 					<>
@@ -123,7 +202,10 @@ function SearchResultsInner({
 						{totalPages > 1 && (
 							<div className="flex justify-center mt-8 items-center gap-1">
 								<button
-									onClick={() => setPage((p) => Math.max(1, p - 1))}
+									onClick={() => {
+										setPage((p) => Math.max(1, p - 1));
+										scrollTop();
+									}}
 									disabled={page === 1}
 									className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-50 hover:bg-gray-50 dark:hover:bg-gray-800 text-sm"
 								>
@@ -156,7 +238,10 @@ function SearchResultsInner({
 										) : (
 											<button
 												key={p}
-												onClick={() => setPage(p)}
+												onClick={() => {
+													setPage(p);
+													scrollTop();
+												}}
 												className={`w-10 h-10 rounded-lg text-sm ${page === p ? "bg-primary-600 text-white" : "border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-800"}`}
 											>
 												{p}
@@ -165,7 +250,10 @@ function SearchResultsInner({
 									);
 								})()}
 								<button
-									onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+									onClick={() => {
+										setPage((p) => Math.min(totalPages, p + 1));
+										scrollTop();
+									}}
 									disabled={page === totalPages}
 									className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-50 hover:bg-gray-50 dark:hover:bg-gray-800 text-sm"
 								>
@@ -177,7 +265,7 @@ function SearchResultsInner({
 				) : (
 					<div className="text-center py-16">
 						<h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">
-							未找到相关视频
+							未找到与「{query}」相关的视频
 						</h3>
 						<Link
 							href="/"

@@ -11,6 +11,16 @@ from app.routes.video.helpers import paginate
 router = APIRouter(prefix="/api/follow", tags=["follow"])
 
 
+@router.post("/feed/seen")
+async def mark_feed_seen(db: AsyncSession = Depends(get_db),
+                         user: User = Depends(get_current_user)):
+    """标记订阅动态已读（清除红点）。必须注册在 /{user_id} 之前避免路径吞并。"""
+    from datetime import datetime, timezone
+    user.feed_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    await db.commit()
+    return {"ok": True}
+
+
 @router.post("/{user_id}")
 async def toggle_follow(user_id: int, db: AsyncSession = Depends(get_db),
                         user: User = Depends(get_current_user)):
@@ -85,19 +95,27 @@ async def list_following(db: AsyncSession = Depends(get_db),
 async def subscription_feed(page: int = 1, per_page: int = 12,
                             db: AsyncSession = Depends(get_db),
                             user: User = Depends(get_current_user)):
-    """获取已关注作者的视频流"""
+    """获取已关注作者的视频流；has_new 表示自上次查看后是否有新内容"""
     # 查询关注的作者 ID
     follows = (await db.execute(
         select(Follow.followed_id).where(Follow.follower_id == user.id)
     )).scalars().all()
 
     if not follows:
-        return {"videos": [], "total": 0, "pages": 0, "current_page": page}
+        return {"videos": [], "total": 0, "pages": 0, "current_page": page,
+                "has_new": False}
 
-    q = (select(Video).options(selectinload(Video.author_rel))
+    q = (select(Video).options(selectinload(Video.author_rel), selectinload(Video.category_rel))
          .where(Video.user_id.in_(follows), Video.status == "approved")
          .order_by(Video.created_at.desc()))
 
     items, total, pages = await paginate(db, q, page, per_page)
+
+    newest = (await db.execute(
+        select(func.max(Video.created_at))
+        .where(Video.user_id.in_(follows), Video.status == "approved")
+    )).scalar()
+    has_new = bool(newest) and (user.feed_seen_at is None or newest > user.feed_seen_at)
+
     return {"videos": [v.to_dict() for v in items], "total": total,
-            "pages": pages, "current_page": page}
+            "pages": pages, "current_page": page, "has_new": has_new}

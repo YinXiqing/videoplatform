@@ -30,7 +30,8 @@ async def _cleanup_db():
     async with AsyncSessionLocal() as db:
         for name in ("testuser_auth", "testuser_dup", "weakpw", "bademail",
                       "testuser_login", "testuser_wrong", "testuser_prof",
-                      "testuser_out", "normaluser"):
+                      "testuser_out", "normaluser", "testuser_scraper_admin",
+                      "testuser_orient"):
             await db.execute(delete(User).where(User.username == name))
         await db.commit()
 

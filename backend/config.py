@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_HOURS: int = 24
 
     DATABASE_URL: str = f"postgresql+asyncpg://videoplatform:videoplatform@localhost/videoplatform"
+    REDIS_URL: str = "redis://localhost:6379/0"
 
     UPLOAD_FOLDER: Path = BASE_DIR / "uploads"
     MAX_UPLOAD_SIZE: int = 500 * 1024 * 1024  # 500MB
@@ -21,6 +22,10 @@ class Settings(BaseSettings):
     CORS_ORIGINS: list[str] = ["http://localhost:3000"]
 
     COOKIE_SECURE: bool = False
+
+    # 是否信任反向代理传来的 X-Forwarded-For（仅部署在 nginx 后时开启；
+    # 直连时开启会被客户端伪造 XFF 绕过 IP 计数去重）
+    TRUST_PROXY: bool = False
 
     RESEND_API_KEY: str = ""
     RESEND_FROM: str = "noreply@resend.dev"

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 const styles: Record<string, { bar: string; icon: string; path: string }> = {
 	success: {
@@ -28,26 +28,38 @@ export default function Toast({
 	message,
 	type = "success",
 	onClose,
+	action,
 }: {
 	message: string;
 	type?: "success" | "error" | "warning" | "info";
 	onClose: () => void;
+	action?: { label: string; onClick: () => void };
 }) {
 	const [visible, setVisible] = useState(false);
+	const [paused, setPaused] = useState(false);
 	const s = styles[type];
+
+	const close = useCallback(() => {
+		setVisible(false);
+		setTimeout(onClose, 300);
+	}, [onClose]);
+
 	useEffect(() => {
 		requestAnimationFrame(() => setVisible(true));
-		const t = setTimeout(() => {
-			setVisible(false);
-			setTimeout(onClose, 300);
-		}, 4000);
+		if (paused) return; // hover 暂停自动消失
+		const t = setTimeout(close, 4000);
 		return () => clearTimeout(t);
-	}, [onClose]);
+	}, [paused, close]);
+
 	return (
 		<div
-			className={`fixed top-6 left-1/2 z-50 -translate-x-1/2 transition-all duration-300 ${visible ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-3"}`}
+			role="status"
+			aria-live="polite"
+			className={`fixed top-6 left-1/2 z-[100] -translate-x-1/2 transition-all duration-300 ${visible ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-3"}`}
 		>
 			<div
+				onMouseEnter={() => setPaused(true)}
+				onMouseLeave={() => setPaused(false)}
 				className={`${s.bar} flex items-center gap-3 px-5 py-3 rounded-xl shadow-lg text-sm font-medium min-w-[260px] max-w-[480px]`}
 			>
 				<svg
@@ -60,12 +72,21 @@ export default function Toast({
 					<path strokeLinecap="round" strokeLinejoin="round" d={s.path} />
 				</svg>
 				<span className="flex-1">{message}</span>
+				{action && (
+					<button
+						onClick={() => {
+							action.onClick();
+							close();
+						}}
+						className="text-primary-600 dark:text-primary-400 hover:underline font-medium flex-shrink-0"
+					>
+						{action.label}
+					</button>
+				)}
 				<button
-					onClick={() => {
-						setVisible(false);
-						setTimeout(onClose, 300);
-					}}
+					onClick={close}
 					className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 flex-shrink-0"
+					aria-label="关闭"
 				>
 					<svg
 						className="w-4 h-4"

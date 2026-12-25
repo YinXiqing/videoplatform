@@ -1,5 +1,14 @@
 "use client";
-import { ExternalLink, LayoutDashboard, LogOut, Rss, Users, Video } from "lucide-react";
+import {
+	ExternalLink,
+	Flag,
+	FolderOpen,
+	LayoutDashboard,
+	LogOut,
+	Rss,
+	Users,
+	Video,
+} from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/contexts/AuthContext";
@@ -9,10 +18,16 @@ const navItems = [
 	{ href: "/admin", label: "概览", icon: LayoutDashboard, exact: true },
 	{ href: "/admin/videos", label: "视频管理", icon: Video },
 	{ href: "/admin/users", label: "用户管理", icon: Users },
+	{ href: "/admin/reports", label: "举报处理", icon: Flag },
+	{ href: "/admin/categories", label: "分类管理", icon: FolderOpen },
 	{ href: "/admin/scraper", label: "视频抓取", icon: Rss },
 ];
 
-export default function AdminLayout({ children }: { children: React.ReactNode }) {
+export default function AdminLayout({
+	children,
+}: {
+	children: React.ReactNode;
+}) {
 	const pathname = usePathname();
 	const { logout } = useAuth();
 
@@ -21,14 +36,19 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
 			<header className="bg-white dark:bg-[#0f0f0f] border-b border-gray-200 dark:border-gray-800">
 				<div className="px-4 sm:px-6">
 					<div className="flex items-center gap-6 overflow-x-auto scrollbar-none">
-						<Link href="/admin" className="flex items-center gap-2 shrink-0 py-3 mr-2">
+						<Link
+							href="/admin"
+							className="flex items-center gap-2 shrink-0 py-3 mr-2"
+						>
 							<span className="text-base font-bold text-gray-900 dark:text-gray-100">
 								管理后台
 							</span>
 						</Link>
 						<nav className="flex items-center gap-1">
 							{navItems.map(({ href, label, icon: Icon, exact }) => {
-								const active = exact ? pathname === href : pathname.startsWith(href);
+								const active = exact
+									? pathname === href
+									: pathname.startsWith(href);
 								return (
 									<Link
 										key={href}

@@ -14,7 +14,7 @@ const dur = (s: number | null) =>
 
 export default function HistoryPage() {
 	const [history, setHistory] = useState<
-		{ watched_at: string; video: Video }[]
+		{ watched_at: string; video: Video; progress_seconds: number }[]
 	>([]);
 	const [loading, setLoading] = useState(true);
 	const [confirmClear, setConfirmClear] = useState(false);
@@ -56,7 +56,8 @@ export default function HistoryPage() {
 							观看历史
 						</h1>
 						{history.length > 0 && (
-							<button type="button"
+							<button
+								type="button"
 								onClick={() => setConfirmClear(true)}
 								className="text-sm text-red-500 hover:text-red-700"
 							>
@@ -100,7 +101,7 @@ export default function HistoryPage() {
 					) : (
 						<>
 							<div className="space-y-3">
-								{history.map(({ watched_at, video }) => (
+								{history.map(({ watched_at, video, progress_seconds }) => (
 									<Link
 										key={`${video.id}-${watched_at}`}
 										href={`/video/${video.id}`}
@@ -123,6 +124,16 @@ export default function HistoryPage() {
 													{dur(video.duration)}
 												</div>
 											)}
+											{progress_seconds > 0 && video.duration && (
+												<div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20">
+													<div
+														className="h-full bg-primary-500"
+														style={{
+															width: `${Math.min(100, (progress_seconds / video.duration) * 100)}%`,
+														}}
+													/>
+												</div>
+											)}
 										</div>
 										<div className="flex-1 min-w-0">
 											<h3 className="font-medium text-gray-900 dark:text-gray-100 line-clamp-2 mb-1">
@@ -133,6 +144,18 @@ export default function HistoryPage() {
 											</p>
 											<p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
 												{new Date(watched_at).toLocaleString()}
+												{progress_seconds > 0 && video.duration && (
+													<span className="ml-2 text-primary-600 dark:text-primary-400">
+														已看{" "}
+														{Math.min(
+															100,
+															Math.round(
+																(progress_seconds / video.duration) * 100,
+															),
+														)}
+														%
+													</span>
+												)}
 											</p>
 										</div>
 									</Link>
@@ -140,8 +163,9 @@ export default function HistoryPage() {
 							</div>
 							{totalPages > 1 && (
 								<div className="flex justify-center items-center gap-2 mt-4">
-									<button type="button"
-						onClick={() => setPage((p) => Math.max(1, p - 1))}
+									<button
+										type="button"
+										onClick={() => setPage((p) => Math.max(1, p - 1))}
 										disabled={page === 1}
 										className="px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800"
 									>
@@ -150,8 +174,9 @@ export default function HistoryPage() {
 									<span className="text-sm text-gray-500 dark:text-gray-400">
 										{page} / {totalPages}
 									</span>
-									<button type="button"
-						onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+									<button
+										type="button"
+										onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
 										disabled={page === totalPages}
 										className="px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800"
 									>

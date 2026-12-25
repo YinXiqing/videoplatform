@@ -34,6 +34,7 @@ export default function Register() {
 		const res = await register(form.username, form.email, form.password);
 		if (res.success) {
 			setSuccess("注册成功！请登录您的账号");
+			setLoading(false); // 成功后复位按钮，不再显示注册中
 			setTimeout(() => router.replace("/login"), 2000);
 		} else {
 			setError(res.error ?? "注册失败");

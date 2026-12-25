@@ -42,8 +42,6 @@ export default function Profile() {
 		setLoading(false);
 	};
 
-	if (!user) return null;
-
 	return (
 		<RequireAuth>
 			<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
@@ -55,15 +53,15 @@ export default function Profile() {
 						<div className="flex items-center space-x-4 mb-6">
 							<div className="w-16 h-16 bg-primary-100 rounded-full flex items-center justify-center">
 								<span className="text-2xl font-bold text-primary-700">
-									{user.username?.charAt(0).toUpperCase()}
+									{user?.username?.charAt(0).toUpperCase() ?? "U"}
 								</span>
 							</div>
 							<div>
 								<p className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-									{user.username}
+									{user?.username}
 								</p>
 								<p className="text-sm text-gray-500 dark:text-gray-400">
-									{user.role === "admin" ? "管理员" : "普通用户"}
+									{user?.role === "admin" ? "管理员" : "普通用户"}
 								</p>
 							</div>
 						</div>
@@ -83,7 +81,7 @@ export default function Profile() {
 								disabled={loading}
 								className="w-full bg-primary-600 text-white py-2.5 rounded-lg hover:bg-primary-700 disabled:opacity-50 text-sm font-medium"
 							>
-								更新邮箱
+								{loading ? "更新中..." : "更新邮箱"}
 							</button>
 						</form>
 					</div>
@@ -113,7 +111,7 @@ export default function Profile() {
 								disabled={loading}
 								className="w-full bg-primary-600 text-white py-2.5 rounded-lg hover:bg-primary-700 disabled:opacity-50 text-sm font-medium"
 							>
-								更新密码
+								{loading ? "更新中..." : "更新密码"}
 							</button>
 						</form>
 					</div>

@@ -62,7 +62,7 @@ async def get_user_profile(user_id: int, db: AsyncSession = Depends(get_db),
 async def get_user_videos(user_id: int, page: int = 1, per_page: int = Query(12, le=100),
                           db: AsyncSession = Depends(get_db)):
     """作者的作品列表（按时间排序）"""
-    q = (select(Video).options(selectinload(Video.author_rel))
+    q = (select(Video).options(selectinload(Video.author_rel), selectinload(Video.category_rel))
          .where(Video.user_id == user_id, Video.status == "approved")
          .order_by(Video.created_at.desc()))
     items, total, pages = await paginate(db, q, page, per_page)
@@ -96,7 +96,8 @@ async def get_user_following(user_id: int, db: AsyncSession = Depends(get_db)):
 async def get_user_favorites(user_id: int, page: int = 1, per_page: int = Query(20, le=100),
                              db: AsyncSession = Depends(get_db)):
     """作者收藏的视频"""
-    q = (select(Favorite).options(selectinload(Favorite.video).selectinload(Video.author_rel))
+    q = (select(Favorite).options(selectinload(Favorite.video).selectinload(Video.author_rel),
+         selectinload(Favorite.video).selectinload(Video.category_rel))
          .where(Favorite.user_id == user_id)
          .order_by(Favorite.created_at.desc()))
     items, total, pages = await paginate(db, q, page, per_page)

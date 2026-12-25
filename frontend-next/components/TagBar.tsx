@@ -1,13 +1,15 @@
 "use client";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import api from "@/lib/api";
 
-function useTags() {
+function useTags(enabled: boolean) {
 	return useQuery({
 		queryKey: ["tags"],
 		queryFn: async () => {
-			const res = await api.get("/video/list", { params: { page: 1, per_page: 50 } });
+			const res = await api.get("/video/list", {
+				params: { page: 1, per_page: 50 },
+			});
 			const tagSet = new Set<string>();
 			(res.data.videos || []).forEach((v: any) =>
 				(v.tags || []).forEach((t: string) => t.trim() && tagSet.add(t.trim())),
@@ -15,6 +17,7 @@ function useTags() {
 			return [...tagSet].sort((a, b) => a.localeCompare(b, "zh"));
 		},
 		staleTime: 5 * 60 * 1000,
+		enabled,
 	});
 }
 
@@ -25,7 +28,8 @@ export default function TagBar() {
 	const activeTag = searchParams.get("tag") || "";
 	const sortBy = searchParams.get("sort") || "newest";
 
-	const { data: tags = [] } = useTags();
+	// 仅在首页启用查询（TagBar 挂在全局 layout，其他页面不需要标签数据）
+	const { data: tags = [] } = useTags(pathname === "/");
 
 	if (pathname !== "/") return null;
 
@@ -36,7 +40,12 @@ export default function TagBar() {
 		router.push(`?${params.toString()}`);
 	};
 
-	const btn = (key: string, active: boolean, label: string, onClick: () => void) => (
+	const btn = (
+		key: string,
+		active: boolean,
+		label: string,
+		onClick: () => void,
+	) => (
 		<button
 			key={key}
 			onClick={onClick}
@@ -55,11 +64,24 @@ export default function TagBar() {
 			<div className="px-4 sm:px-6 lg:px-4">
 				<div className="flex items-center gap-3 overflow-x-auto scrollbar-none py-2">
 					{/* 排序 */}
-					{btn("sort-newest", activeTag === "" && sortBy === "newest", "最新", () => {
-						setParam("sort", "");
-						setParam("tag", "");
+					{btn(
+						"sort-newest",
+						activeTag === "" && sortBy === "newest",
+						"最新",
+						() => {
+							router.push("/");
+						},
+					)}
+					{btn("sort-popular", sortBy === "popular", "最热", () =>
+						setParam("sort", "popular"),
+					)}
+					{btn("sort-hot", sortBy === "hot", "热榜", () => {
+						// 热榜为全局排名，不兼容标签过滤 → 切热榜时同步清 tag，避免筛选被静默忽略
+						const params = new URLSearchParams(searchParams.toString());
+						params.set("sort", "hot");
+						params.delete("tag");
+						router.push(`?${params.toString()}`);
 					})}
-					{btn("sort-popular", sortBy === "popular", "最热", () => setParam("sort", "popular"))}
 
 					{/* 分隔 */}
 					<div className="w-px h-5 bg-gray-300 dark:bg-gray-700 shrink-0" />

@@ -21,12 +21,51 @@ export interface Video {
 	view_count: number;
 	user_id: number;
 	author: string | null;
+	category_id: number | null;
+	category: string | null;
+	category_name: string | null;
 	source_url: string | null;
 	video_url: string | null;
 	page_url: string | null;
-	is_scraped: boolean;
 	hls_ready: boolean;
+	transcode_progress: number;
+	width?: number;
+	height?: number;
+	orientation?: "landscape" | "portrait" | null;
 	created_at: string;
+}
+
+export interface Category {
+	id: number;
+	name: string;
+	slug: string;
+	description: string | null;
+	video_count?: number;
+	created_at: string;
+}
+
+export interface Comment {
+	id: number;
+	video_id: number;
+	user_id: number;
+	parent_id: number | null;
+	author: string;
+	content: string;
+	is_deleted: boolean;
+	created_at: string;
+}
+
+export interface Report {
+	id: number;
+	video_id: number;
+	video_title: string | null;
+	video_status: string | null;
+	reporter: string | null;
+	reason: string;
+	detail: string | null;
+	status: "pending" | "resolved" | "dismissed";
+	created_at: string;
+	resolved_at: string | null;
 }
 
 export interface ScrapedVideo {
@@ -45,6 +84,7 @@ export interface ScrapedVideo {
 	local_filename: string | null;
 	is_m3u8: boolean;
 	video_id: number | null;
+	resolution?: string | null;
 }
 
 export interface PaginatedResponse<T> {

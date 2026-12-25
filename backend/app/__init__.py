@@ -33,7 +33,7 @@ async def _run_migrations():
     # 兜底：create_all 建表（首次部署或 alembic 失败时）
     try:
         from app.database import engine, Base
-        from app.models import User, Video, PasswordResetToken, WatchHistory, ScrapedVideoInfo, Favorite  # noqa: F401
+        from app.models import User, Video, PasswordResetToken, WatchHistory, ScrapedVideoInfo, Favorite, Category, Comment, Report  # noqa: F401
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         # 标记迁移头，后续增量走 alembic
@@ -61,7 +61,9 @@ async def lifespan(app: FastAPI):
         await db.commit()
     yield
     from app.routes.video.helpers import async_close_session
+    from app.task_queue import close_pool
     await async_close_session()
+    await close_pool()
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
     """为每个请求注入唯一 request_id，写入日志上下文和响应头"""
@@ -123,8 +125,6 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     from app.routes.follow import router as follow_router
     app.include_router(follow_router)
-    from app.routes.ws import router as ws_router
-    app.include_router(ws_router)
     from app.routes.user import router as user_router
     app.include_router(user_router)
 

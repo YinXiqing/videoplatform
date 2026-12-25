@@ -2,14 +2,15 @@ import SearchResults from "@/components/SearchResults";
 import { serverFetch } from "@/lib/server-api";
 import type { Video } from "@/types";
 
-async function searchVideos(query: string) {
+async function searchVideos(query: string, sort: string, tag: string) {
 	try {
 		const params = new URLSearchParams({
 			page: "1",
 			per_page: "12",
-			sort: "newest",
+			sort: sort || "newest",
 		});
 		if (query) params.set("search", query);
+		if (tag) params.set("tag", tag);
 		const res = await serverFetch(`/api/video/list?${params}`);
 		if (!res.ok) return { videos: [], total: 0, pages: 1, tags: [] };
 		const data = await res.json();
@@ -40,10 +41,10 @@ export async function generateMetadata({
 export default async function SearchPage({
 	searchParams,
 }: {
-	searchParams: Promise<{ search?: string }>;
+	searchParams: Promise<{ search?: string; sort?: string; tag?: string }>;
 }) {
-	const { search: query = "" } = await searchParams;
-	const { videos, total, pages, tags } = await searchVideos(query);
+	const { search: query = "", sort = "newest", tag = "" } = await searchParams;
+	const { videos, total, pages, tags } = await searchVideos(query, sort, tag);
 
 	return (
 		<SearchResults

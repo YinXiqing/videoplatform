@@ -2,13 +2,8 @@
 import Image from "next/image";
 import Link from "next/link";
 import { memo, useEffect, useRef, useState } from "react";
+import { loadHls } from "@/lib/hls";
 import type { Video } from "@/types";
-
-declare global {
-	interface Window {
-		Hls: any;
-	}
-}
 
 function VideoCard({
 	video,
@@ -45,60 +40,23 @@ function VideoCard({
 		return () => obs.disconnect();
 	}, []);
 
-	// 进入视口后预加载 HLS，解码一帧后暂停
+	// 进入视口后预加载 HLS（惰性加载 hls.js 并挂到 window.Hls），解码一帧后暂停
 	useEffect(() => {
 		if (!inViewport || hlsError || !video.hls_ready) return;
 		const el = videoRef.current;
-		if (!el || loadedRef.current) return;
+		if (!el) return;
+		if (loadedRef.current) {
+			// 已预载过：回屏恢复加载；仍处悬停态则继续播放
+			if (hlsRef.current) hlsRef.current.startLoad();
+			if (isHoveredRef.current) el.play().catch(() => {});
+			return;
+		}
 
 		const src = `/api/video/hls/${video.id}/index.m3u8`;
+		let cancelled = false;
+		let eventCleanup: (() => void) | null = null;
 
-		if (window.Hls?.isSupported()) {
-			const hls = new window.Hls({
-				enableWorker: true,
-				maxBufferLength: 2,
-				startLevel: 0,
-			});
-			hlsRef.current = hls;
-			hls.loadSource(src);
-			hls.attachMedia(el);
-
-			let preloaded = false;
-			hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-				el.play().catch(() => {});
-			});
-			hls.on(window.Hls.Events.ERROR, (_e: any, data: any) => {
-				if (data.fatal) {
-					setHlsError(true);
-					hls.destroy();
-					hlsRef.current = null;
-				}
-			});
-
-			const onPlaying = () => {
-				if (preloaded) return;
-				preloaded = true;
-				el.pause();
-				el.currentTime = 0;
-				loadedRef.current = true;
-				setVideoLoaded(true);
-				if (isHoveredRef.current) el.play().catch(() => {});
-			};
-			el.addEventListener("playing", onPlaying);
-
-			return () => {
-				el.removeEventListener("playing", onPlaying);
-				if (hlsRef.current) {
-					hlsRef.current.destroy();
-					hlsRef.current = null;
-				}
-				el.pause();
-				el.removeAttribute("src");
-				loadedRef.current = false;
-				setVideoLoaded(false);
-				setProgress(0);
-			};
-		} else if (el.canPlayType("application/vnd.apple.mpegurl")) {
+		const startNative = () => {
 			el.src = src;
 			const onLoaded = () => {
 				el.pause();
@@ -108,15 +66,68 @@ function VideoCard({
 				if (isHoveredRef.current) el.play().catch(() => {});
 			};
 			el.addEventListener("loadeddata", onLoaded);
-			return () => {
-				el.removeEventListener("loadeddata", onLoaded);
-				el.pause();
+			eventCleanup = () => el.removeEventListener("loadeddata", onLoaded);
+		};
+
+		loadHls().then((Hls) => {
+			if (cancelled || !el) return;
+
+			if (Hls?.isSupported()) {
+				const hls = new Hls({
+					enableWorker: true,
+					maxBufferLength: 2,
+					startLevel: 0,
+				});
+				hlsRef.current = hls;
+				hls.loadSource(src);
+				hls.attachMedia(el);
+
+				let preloaded = false;
+				hls.on(Hls.Events.MANIFEST_PARSED, () => {
+					el.play().catch(() => {});
+				});
+				hls.on(Hls.Events.ERROR, (_e: any, data: any) => {
+					if (data.fatal) {
+						setHlsError(true);
+						hls.destroy();
+						if (hlsRef.current === hls) hlsRef.current = null;
+					}
+				});
+
+				const onPlaying = () => {
+					if (preloaded) return;
+					preloaded = true;
+					el.pause();
+					el.currentTime = 0;
+					loadedRef.current = true;
+					setVideoLoaded(true);
+					if (isHoveredRef.current) el.play().catch(() => {});
+				};
+				el.addEventListener("playing", onPlaying);
+				eventCleanup = () => el.removeEventListener("playing", onPlaying);
+			} else if (el.canPlayType("application/vnd.apple.mpegurl")) {
+				startNative();
+			}
+		});
+
+		return () => {
+			cancelled = true;
+			eventCleanup?.();
+			el.pause();
+			if (loadedRef.current) {
+				// 已完成预载：保留实例，离屏只停止加载，回屏复用（避免重复下载 m3u8+分片）
+				if (hlsRef.current) hlsRef.current.stopLoad();
+			} else {
+				// 预载未完成就离屏（快速滚过的罕见场景）：销毁，回屏重新加载
+				if (hlsRef.current) {
+					hlsRef.current.destroy();
+					hlsRef.current = null;
+				}
 				el.removeAttribute("src");
-				loadedRef.current = false;
 				setVideoLoaded(false);
-				setProgress(0);
-			};
-		}
+			}
+			setProgress(0);
+		};
 	}, [inViewport, video.id, video.hls_ready, hlsError]);
 
 	const handleEnter = () => {
@@ -125,6 +136,8 @@ function VideoCard({
 		setIsHovered(true);
 		const el = videoRef.current;
 		if (el && loadedRef.current) {
+			// 恢复加载（离屏时已 stopLoad）
+			if (hlsRef.current) hlsRef.current.startLoad();
 			el.currentTime = 0;
 			el.play().catch(() => {});
 		}
@@ -137,6 +150,8 @@ function VideoCard({
 		if (el) {
 			el.pause();
 			el.currentTime = 0;
+			// 未悬停时停止拉流，避免后台继续缓冲
+			if (hlsRef.current) hlsRef.current.stopLoad();
 		}
 		setProgress(0);
 	};
@@ -166,7 +181,7 @@ function VideoCard({
 						muted
 						loop
 						playsInline
-					preload="metadata"
+						preload="metadata"
 						className="absolute inset-0 w-full h-full object-cover"
 						onTimeUpdate={handleTimeUpdate}
 					/>
@@ -205,20 +220,14 @@ function VideoCard({
 					)}
 				</div>
 			</Link>
-			<div className="p-4">
+			<div className="px-3 pt-2.5 pb-3">
 				<h3 className="font-semibold text-gray-900 dark:text-gray-100 mb-1 line-clamp-2 group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors text-sm leading-snug min-h-[2.5rem]">
 					<Link href={`/video/${video.id}`}>{video.title}</Link>
 				</h3>
-				<p className="text-sm text-gray-500 dark:text-gray-400 truncate">
-					{video.author}
+				<p className="text-xs text-gray-400 dark:text-gray-500 truncate">
+					{video.author} · {formatViews?.(video.view_count) ?? video.view_count}{" "}
+					次观看 · {video.created_at.slice(0, 10)}
 				</p>
-				<div className="flex items-center text-xs text-gray-400 dark:text-gray-500 space-x-2">
-					<span>
-						{formatViews?.(video.view_count) ?? video.view_count} 次观看
-					</span>
-					<span>•</span>
-					<span>{video.created_at.slice(0, 10)}</span>
-				</div>
 			</div>
 		</div>
 	);

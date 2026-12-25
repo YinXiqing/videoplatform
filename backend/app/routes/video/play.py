@@ -9,15 +9,27 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 import aiohttp
 from app.deps import get_db, get_current_user, get_optional_user
-from app.models import Video, WatchHistory, User
+from app.models import Video, WatchHistory, User, ScrapedVideoInfo
 from config import settings
+from app.limiter import limiter
 from app.routes.video.helpers import (
-    _check_url, _get_fresh_url, _ip_view_cache, BLOCKED, _get_session,
-    _is_private_ip, _cache_remote_cover,
+    _ip_view_cache, BLOCKED, _get_session,
+    _is_private_ip, _resolve_public_only, _is_allowed_proxy_host,
+    _get_allowed_hosts, _segment_hosts, _cache_remote_cover,
 )
 from app.logger import logger
 
 router = APIRouter(tags=["video"])
+
+
+def _client_ip(request: Request) -> str:
+    """客户端 IP：仅在 TRUST_PROXY（部署在 nginx 后）时信任 X-Forwarded-For，
+    直连场景防止客户端伪造 XFF 绕过 IP 维度去重/限流。"""
+    if settings.TRUST_PROXY:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 @router.get("/stream/{video_id}")
@@ -42,22 +54,23 @@ async def stream_video(request: Request, video_id: int, db: AsyncSession = Depen
         if recent:
             should_count = False
     else:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+        ip = _client_ip(request)
         key = (ip, video_id)
         if key in _ip_view_cache:
             should_count = False
         else:
             _ip_view_cache[key] = True
     if should_count:
-        await db.execute(update(Video).where(Video.id == video_id).values(view_count=Video.view_count + 1))
-        await db.commit()
+        from app.counters import record_view
+        if not await record_view(video_id):
+            # Redis 不可用回退直写 PG（保持原行为）
+            await db.execute(update(Video).where(Video.id == video_id).values(view_count=Video.view_count + 1))
+            await db.commit()
     if video.hls_ready:
         return {"is_hls": True, "video_url": f"/api/video/hls/{video_id}/index.m3u8"}
-    if not video.is_scraped:
-        path = settings.UPLOAD_FOLDER / video.filename
-        if path.exists():
-            return {"is_hls": False, "video_url": f"/api/video/file/{video_id}"}
+    path = settings.UPLOAD_FOLDER / video.filename
+    if path.exists():
+        return {"is_hls": False, "video_url": f"/api/video/file/{video_id}"}
     raise HTTPException(503, "视频正在处理中，请稍后再试")
 
 
@@ -65,7 +78,7 @@ async def stream_video(request: Request, video_id: int, db: AsyncSession = Depen
 async def serve_file(video_id: int, db: AsyncSession = Depends(get_db),
                      user: Optional[User] = Depends(get_optional_user)):
     video = await db.get(Video, video_id)
-    if not video or video.is_scraped:
+    if not video:
         raise HTTPException(404)
     if video.status not in ("approved", "pending"):
         if not user or (user.id != video.user_id and user.role != "admin"):
@@ -154,41 +167,41 @@ async def download_video(video_id: int, db: AsyncSession = Depends(get_db),
                                  "Cache-Control": "public, max-age=86400"})
 
 
-@router.get("/refresh-url/{video_id}")
-async def refresh_video_url(video_id: int, db: AsyncSession = Depends(get_db),
-                            user: User = Depends(get_current_user)):
-    video = await db.get(Video, video_id)
-    if not video or not video.is_scraped or not video.page_url:
-        return {"video_url": video.source_url if video else None}
-    new_url, new_headers = await _get_fresh_url(video.page_url)
-    if new_url:
-        await db.execute(update(Video).where(Video.id == video_id).values(
-            source_url=new_url,
-            http_headers=json.dumps(new_headers) if new_headers else video.http_headers,
-        ))
-        await db.commit()
-    return {"video_url": new_url or video.source_url}
-
-
 @router.get("/proxy")
-async def proxy_stream(url: str, referer: str = "", db: AsyncSession = Depends(get_db)):
-    from urllib.parse import urlparse, urljoin, urlunparse
+@limiter.limit("60/minute")
+async def proxy_stream(request: Request, url: str, referer: str = "",
+                       db: AsyncSession = Depends(get_db)):
+    from urllib.parse import urlparse, urljoin, urlunparse, quote
     try:
         p = urlparse(url)
         if not p.hostname or p.scheme not in ("http", "https"):
             raise HTTPException(403, "已阻止")
-        if BLOCKED.match(p.hostname) or _is_private_ip(p.hostname):
+        host = p.hostname.lower().rstrip(".")
+        if BLOCKED.match(host) or _is_private_ip(host):
             raise HTTPException(403, "已阻止")
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(400, "无效的 URL")
 
+    # DNS 解析后逐一校验 IP（防 DNS 重绑定指向内网）
+    if not await _resolve_public_only(host):
+        raise HTTPException(403, "已阻止")
+    # 域名白名单：只允许代理 DB 中抓取源域名（及其子域名、清单内引用的分段域名）
+    await _get_allowed_hosts(db)
+    if not _is_allowed_proxy_host(host):
+        raise HTTPException(403, "已阻止")
+
     stored_headers: dict = {}
     try:
-        video = (await db.execute(select(Video).where(Video.source_url == url))).scalars().first()
-        if video and video.http_headers:
-            stored_headers = json.loads(video.http_headers)
+        # 请求头来自抓取清单（Video.source_url 已无写入方）
+        info = (await db.execute(
+            select(ScrapedVideoInfo).where(ScrapedVideoInfo.source_url == url)
+        )).scalars().first()
+        if info and info.http_headers:
+            parsed = json.loads(info.http_headers)
+            if isinstance(parsed, dict):
+                stored_headers = parsed
     except Exception as e:
         logger.warning("proxy_headers_parse_failed", url=url[:120], error=str(e))
 
@@ -211,7 +224,16 @@ async def proxy_stream(url: str, referer: str = "", db: AsyncSession = Depends(g
                             stripped = l.strip()
                             if stripped and not stripped.startswith("#"):
                                 seg_url = urljoin(base, stripped)
-                                lines.append(f"/api/video/proxy?url={seg_url}&referer={effective_referer}")
+                                # 把分段域名加入放行缓存（CDN 域名可能与清单域名不同）
+                                try:
+                                    seg_host = urlparse(seg_url).hostname
+                                    if seg_host:
+                                        _segment_hosts[seg_host.lower().rstrip(".")] = True
+                                except Exception:
+                                    pass
+                                lines.append(
+                                    f"/api/video/proxy?url={quote(seg_url, safe='')}"
+                                    f"&referer={quote(effective_referer, safe='')}")
                             else:
                                 lines.append(l)
                         yield "\n".join(lines).encode()
