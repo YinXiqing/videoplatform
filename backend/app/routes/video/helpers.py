@@ -388,6 +388,88 @@ def _is_91pn_url(url: str) -> bool:
     return "91pn" in hostname or "91porn" in hostname
 
 
+def _is_hsex_url(url: str) -> bool:
+    hostname = (urlparse(url).hostname or "").lower()
+    return "hsex.icu" in hostname or hostname.endswith(".hsex.icu")
+
+
+def _extract_hsex(url: str) -> tuple[str, str, int, str, dict, bool, str | None]:
+    """hsex.icu 站点规则：优先 yt-dlp（可解析页面内嵌 HLS），失败时解析页面 HTML 找视频地址。
+
+    返回元组同 _ydlp_extract：(title, cover_url, duration, video_url, headers, is_m3u8, resolution)。
+    """
+    # 1) 优先 yt-dlp（本站点通常由 HTML5MediaEmbed 解析出 HLS/直链，Headers 完整）
+    try:
+        result = _ydlp_extract(url, "", None)
+        if result and result[3]:
+            return result
+    except Exception:
+        pass
+
+    # 2) 回退：抓取页面 HTML，解析 m3u8/mp4 或 <video><source>
+    parsed = urlparse(url)
+    page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
+        url,
+        max_bytes=5 * 1024 * 1024,
+        max_redirects=5,
+        timeout_seconds=30,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "Chrome/139.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Referer": url,
+        },
+    ))
+    page = page_bytes.decode("utf-8", errors="replace").replace("\\/", "/").replace("\\\\", "")
+
+    def meta_content(property_name: str) -> str:
+        m = re.search(
+            rf'<meta[^>]+(?:property|name)=["\']{re.escape(property_name)}["\'][^>]+content=["\']([^"\']+)["\']',
+            page, re.I)
+        if not m:
+            m = re.search(
+                rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(property_name)}["\']',
+                page, re.I)
+        return m.group(1).strip() if m else ""
+
+    title = meta_content("og:title") or meta_content("twitter:title") or "Untitled"
+    cover_url = meta_content("og:image")
+    if not cover_url:
+        m = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+                      page, re.I)
+        cover_url = m.group(1) if m else ""
+
+    # 时长（页内常见 "时长 xx:xx"）
+    duration = 0
+    dm = re.search(r"时长\s*(\d{1,2}):([0-5]\d)", page)
+    if not dm:
+        dm = re.search(r"(\d{1,2}):([0-5]\d)\s*(?:秒|分钟|时)", page)
+    if dm:
+        duration = int(dm.group(1)) * 60 + int(dm.group(2))
+
+    # 视频地址：m3u8 优先（本站点为 HLS），其次 mp4，最后 <video>/<source> src
+    m3u8s = re.findall(r'https://[^"\'\s\\<>]+?\.m3u8(?:\?[^"\'\s\\<>]*)?', page)
+    mp4s = re.findall(r'https://[^"\'\s\\<>]+?\.mp4(?:\?[^"\'\s\\<>]*)?', page)
+    if m3u8s:
+        video_url = m3u8s[0]
+        is_m3u8 = True
+    elif mp4s:
+        video_url = mp4s[0]
+        is_m3u8 = False
+    else:
+        vm = re.search(r'<video[^>]+src=["\']([^"\']+)["\']', page, re.I) \
+            or re.search(r'<source[^>]+src=["\']([^"\']+)["\']', page, re.I)
+        if not vm:
+            raise ValueError("页面未包含可识别的视频地址")
+        video_url = vm.group(1)
+        is_m3u8 = video_url.lower().endswith(".m3u8")
+        if video_url.startswith("/"):
+            video_url = urljoin(url, video_url)
+
+    headers = _sanitize_http_headers({"Referer": url, "User-Agent": "Mozilla/5.0"})
+    return title, cover_url, duration, video_url, headers, is_m3u8, None
+
+
 def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
     """通用发现列表页面中的视频，不依赖特定网站规则。"""
     import yt_dlp

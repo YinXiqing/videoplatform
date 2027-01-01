@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import uuid
 import pytest
 
 from app.routes.video.helpers import (
@@ -612,3 +613,102 @@ async def test_delete_published_keeps_video_files(client):
         async with AsyncSessionLocal() as db:
             await db.execute(delete(ScrapedVideoInfo).where(ScrapedVideoInfo.id == sid))
             await db.commit()
+
+
+# ── hsex.icu 站点规则 ──
+
+def test_is_hsex_url():
+    from app.routes.video.helpers import _is_hsex_url
+    assert _is_hsex_url("https://hsex.icu/video-1236111.htm")
+    assert _is_hsex_url("https://www.hsex.icu/video/1")
+    assert not _is_hsex_url("https://example.com/video-123.htm")
+
+
+def test_extract_hsex_prefers_ytdlp_and_returns_hls(monkeypatch):
+    from app.routes.video import helpers
+
+    called = {}
+
+    def fake_ytdlp(url, format_str="", extractor_args=None):
+        called["url"] = url
+        return ("测试标题", "https://img.example/t.jpg", 120,
+                "https://cdn.example/hls/1/index.m3u8",
+                {"Referer": url, "User-Agent": "UA"}, True, "640x360")
+
+    monkeypatch.setattr(helpers, "_ydlp_extract", fake_ytdlp)
+    _u = "https://hsex.icu/video-1.htm"
+    res = helpers._extract_hsex(_u)
+    assert called["url"] == _u
+    assert res[5] is True  # is_m3u8
+    assert res[3].endswith(".m3u8")
+    assert res[6] == "640x360"
+
+
+def test_extract_hsex_falls_back_to_page_parse(monkeypatch):
+    from app.routes.video import helpers
+
+    def fake_ytdlp(url, format_str="", extractor_args=None):
+        raise ValueError("no formats")
+
+    monkeypatch.setattr(helpers, "_ydlp_extract", fake_ytdlp)
+
+    html = """
+    <html><head>
+      <meta property="og:title" content="页面标题">
+      <meta property="og:image" content="https://img.example/c.jpg">
+      <script>var player="https://cdn.example/hls/9/index.m3u8?x=1";</script>
+    </head><body>
+      <video poster="https://img.example/p.jpg"><source src="https://cdn.example/hls/9/index.m3u8"></video>
+    </body></html>
+    """
+
+    async def fake_fetch(url, **kwargs):
+        return html.encode("utf-8"), "text/html", url
+
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    res = helpers._extract_hsex("https://hsex.icu/video-9.htm")
+    assert res[0] == "页面标题"
+    assert res[5] is True
+    assert "cdn.example/hls/9/index.m3u8" in res[3]
+
+
+@pytest.mark.asyncio
+async def test_scrape_routes_hsex_to_adapter(client, monkeypatch):
+    """POST /api/admin/scrape 对 hsex.icu 走 _extract_hsex（而非 yt-dlp 直连）。"""
+    from app.routes.admin import scraper as scraper_mod
+
+    # 注册管理员
+    await client.post("/api/auth/register",
+                     json={"username": "testuser_hsexadmin",
+                           "email": "hsexadmin@example.com",
+                           "password": "secret123"})
+    lr = await client.post("/api/auth/login",
+                          json={"username": "testuser_hsexadmin",
+                                "password": "secret123"})
+    token = lr.json()["access_token"]
+    from app.database import AsyncSessionLocal
+    from app.models import User
+    from sqlalchemy import select
+    async with AsyncSessionLocal() as db:
+        u = (await db.execute(select(User).where(User.username == "testuser_hsexadmin"))).scalar_one()
+        u.role = "admin"
+        await db.commit()
+
+    called = {}
+
+    def fake_extract(url):
+        called["url"] = url
+        return ("hsex标题", "https://img/t.jpg", 60,
+                "https://cdn.example/hls/1/index.m3u8",
+                {"Referer": url, "User-Agent": "UA"}, True, "640x360")
+
+    monkeypatch.setattr(scraper_mod, "_extract_hsex", fake_extract)
+    monkeypatch.setattr(scraper_mod, "_validate_public_http_url",
+                      lambda url: asyncio.sleep(0, result=(True, "")))
+    hsex_url = f"https://hsex.icu/video-{uuid.uuid4().int}"
+
+    res = await client.post("/api/admin/scrape", json={"url": hsex_url},
+                           headers={"Authorization": f"Bearer {token}"})
+    # 关键：hsex 必须走 _extract_hsex，而不是 yt-dlp
+    assert called.get("url") == hsex_url, called
+    assert res.status_code in (200, 500)  # 500 也说明已进入适配器（下游 CDN 无效）

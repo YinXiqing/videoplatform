@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
     _get_session, paginate, _ydlp_extract, _ydlp_discover,
-    _extract_91pn, _is_91pn_url, _validate_public_http_url, _fetch_public_bytes,
+    _extract_91pn, _is_91pn_url, _extract_hsex, _is_hsex_url,
+    _validate_public_http_url, _fetch_public_bytes,
     ScraperEgressPolicyError, _require_scraper_egress_proxy,
 )
 from app.routes.admin.scrape_adapters import canonicalize_url
@@ -171,6 +172,9 @@ async def scrape_video(data: ScrapeIn, db: AsyncSession = Depends(get_db),
         if _is_91pn_url(url):
             title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                 None, _extract_91pn, url)
+        elif _is_hsex_url(url):
+            title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
+                None, _extract_hsex, url)
         else:
             title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                 None, _ydlp_extract, url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
@@ -281,6 +285,9 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
                 if _is_91pn_url(url):
                     title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                         None, _extract_91pn, url)
+                elif _is_hsex_url(url):
+                    title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
+                        None, _extract_hsex, url)
                 else:
                     title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                         None, _ydlp_extract, url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
@@ -470,6 +477,12 @@ async def _do_download(scraped_id: int, source_url: str):
         if _is_91pn_url(source_url):
             _, _, _, download_url, _, _, _ = await loop.run_in_executor(
                 None, lambda: _extract_91pn(source_url))
+            media_ok, media_reason = await _validate_public_http_url(download_url)
+            if not media_ok:
+                raise RuntimeError(f"抓取到的视频地址不安全: {media_reason}")
+        elif _is_hsex_url(source_url):
+            _, _, _, download_url, _, _, _ = await loop.run_in_executor(
+                None, lambda: _extract_hsex(source_url))
             media_ok, media_reason = await _validate_public_http_url(download_url)
             if not media_ok:
                 raise RuntimeError(f"抓取到的视频地址不安全: {media_reason}")
