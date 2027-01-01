@@ -91,7 +91,7 @@ export default async function VideoDetail({
 					dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
 				/>
 			)}
-			<div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+			<div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 2xl:max-w-[96rem]">
 				<VideoDetailClient id={id} initialVideo={video} />
 			</div>
 		</div>

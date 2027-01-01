@@ -10,6 +10,15 @@ import { hasMobileNavigation, isAuthPath } from "@/lib/navigation";
 import NotificationBell from "./NotificationBell";
 import ThemeToggle from "./ThemeToggle";
 
+const mobileAccountPaths = new Set([
+	"/profile",
+	"/my-videos",
+	"/history",
+	"/favorites",
+	"/subscriptions",
+	"/my-reports",
+]);
+
 export default function Navbar() {
 	const { user, logout } = useAuth();
 	const { toggle } = useSidebar();
@@ -19,6 +28,19 @@ export default function Navbar() {
 	const uploadHref = user ? "/upload" : "/login?returnTo=%2Fupload";
 	const authPage = isAuthPath(pathname);
 	const showSearch = !authPage;
+	const activeMobileNavKey =
+		pathname === "/"
+			? "home"
+			: pathname === "/categories" || pathname.startsWith("/category/")
+				? "categories"
+				: pathname === "/search"
+					? "search"
+					: pathname === "/upload"
+						? "upload"
+						: pathname === `/user/${user?.id}` ||
+								mobileAccountPaths.has(pathname)
+							? "account"
+							: null;
 	const [q, setQ] = useState("");
 	const [showHistory, setShowHistory] = useState(false);
 	const [searchHistory, setSearchHistory] = useState<string[]>([]);
@@ -175,18 +197,12 @@ export default function Navbar() {
 							</button>
 						</div>
 					)}
-					{!authPage && (
-						<button
-							onClick={toggle}
-							className="md:hidden p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors flex-shrink-0 ml-2"
-							aria-label="菜单"
-						>
-							<Menu className="w-5 h-5 text-gray-600 dark:text-gray-400" />
-						</button>
-					)}
 					<Link
 						href="/"
-						className="flex items-center gap-2 flex-shrink-0 ml-1 md:ml-0"
+						aria-label="首页"
+						className={`flex flex-shrink-0 items-center ${
+							authPage ? "ml-3 sm:ml-4" : "ml-3 md:ml-0"
+						}`}
 					>
 						<div className="w-7 h-7 bg-primary-600 rounded-lg flex items-center justify-center">
 							<svg
@@ -197,9 +213,6 @@ export default function Navbar() {
 								<path d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" />
 							</svg>
 						</div>
-						<span className="hidden sm:block text-base font-bold text-gray-900 dark:text-gray-100">
-							视频平台
-						</span>
 					</Link>
 					<div className="hidden md:flex flex-1 justify-center px-4">
 						{showSearch && (
@@ -229,11 +242,11 @@ export default function Navbar() {
 							</form>
 						)}
 					</div>
-					<div className="flex items-center gap-2 flex-shrink-0 pr-4">
+					<div className="flex flex-shrink-0 items-center gap-1 pr-3 sm:gap-2 sm:pr-4">
 						{!authPage && (
 							<Link
 								href={uploadHref}
-								className="hidden sm:flex items-center gap-1 text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 transition-colors px-2 py-1 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800"
+								className="hidden items-center gap-1 rounded-lg px-2 py-1 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-50 hover:text-primary-600 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-primary-400 md:flex"
 							>
 								<Upload className="w-4 h-4" />
 								<span className="hidden md:block">上传</span>
@@ -276,13 +289,13 @@ export default function Navbar() {
 									<>
 										<Link
 											href="/login"
-											className="text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 px-2"
+											className="inline-flex min-h-9 items-center rounded-lg border border-gray-200 px-3 text-sm font-medium text-gray-700 hover:bg-gray-100 hover:text-primary-600 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800 dark:hover:text-primary-400"
 										>
 											登录
 										</Link>
 										<Link
 											href="/register"
-											className="bg-primary-600 text-white px-3 py-1.5 rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
+											className="inline-flex min-h-9 items-center whitespace-nowrap rounded-lg bg-primary-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-primary-700"
 										>
 											注册
 										</Link>
@@ -321,54 +334,80 @@ export default function Navbar() {
 			</header>
 
 			{hasMobileNavigation(pathname) && (
-				<nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white dark:bg-[#0f0f0f] border-t border-gray-200 dark:border-gray-800 z-50 flex">
+				<nav
+					aria-label="移动端主导航"
+					className="fixed bottom-0 left-0 right-0 z-50 flex border-t border-gray-200 bg-white pb-[env(safe-area-inset-bottom)] dark:border-gray-800 dark:bg-[#0f0f0f] md:hidden"
+				>
 					{[
 						{
+							key: "home",
 							href: "/",
 							label: "首页",
 							d: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6",
 						},
 						{
+							key: "categories",
+							href: "/categories",
+							label: "分类",
+							d: "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
+						},
+						{
+							key: "search",
 							href: "/search",
 							label: "搜索",
 							d: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z",
 						},
 						{
+							key: "upload",
 							href: uploadHref,
 							label: "上传",
 							d: "M12 4v16m8-8H4",
 						},
-						user
-							? {
-									href: `/user/${user.id}`,
-									label: "我的",
-									d: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
-								}
-							: {
-									href: "/login",
-									label: "登录",
-									d: "M11 16l-4-4m0 0l4-4m-4 4h14m-5 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h7a3 3 0 013 3v1",
-								},
+						...(user
+							? [
+									{
+										key: "account",
+										href: "/profile",
+										label: "我的",
+										d: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
+									},
+								]
+							: []),
 					].map((item) => (
 						<Link
 							key={item.label}
 							href={item.href}
-							className={`flex-1 flex flex-col items-center py-2 text-xs transition-colors ${pathname === item.href ? "text-primary-600" : "text-gray-500"}`}
+							aria-current={
+								item.key === activeMobileNavKey ? "page" : undefined
+							}
+							className={`flex min-h-16 flex-1 flex-col items-center justify-center py-1.5 text-xs transition-colors ${
+								item.key === activeMobileNavKey
+									? "font-medium text-primary-600"
+									: "text-gray-500"
+							}`}
 						>
-							<svg
-								className="w-5 h-5 mb-0.5"
-								fill="none"
-								stroke="currentColor"
-								viewBox="0 0 24 24"
+							<span
+								className={`mb-0.5 flex h-8 w-8 items-center justify-center rounded-full ${
+									item.key === "upload"
+										? "bg-primary-600 text-white shadow-sm"
+										: ""
+								}`}
 							>
-								<path
-									strokeLinecap="round"
-									strokeLinejoin="round"
-									strokeWidth={2}
-									d={item.d}
-								/>
-							</svg>
-							{item.label}
+								<svg
+									className="h-5 w-5"
+									fill="none"
+									stroke="currentColor"
+									viewBox="0 0 24 24"
+								>
+									<path
+										strokeLinecap="round"
+										strokeLinejoin="round"
+										strokeWidth={2}
+										d={item.d}
+									/>
+								</svg>
+							</span>
+							<span className="leading-4">{item.label}</span>
 						</Link>
 					))}
 				</nav>

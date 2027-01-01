@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import AuthCard from "@/components/AuthCard";
 import { useAuth } from "@/contexts/AuthContext";
 import { validatePassword } from "@/lib/password";
 
@@ -72,22 +73,21 @@ export default function Register() {
 	];
 
 	return (
-		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center py-12 px-4">
-			<div className="max-w-sm w-full">
-				<div className="text-center mb-8">
-					<div className="w-12 h-12 bg-primary-600 rounded-xl flex items-center justify-center mx-auto mb-4">
-						<svg
-							className="w-6 h-6 text-white"
-							fill="currentColor"
-							viewBox="0 0 20 20"
-						>
-							<path d="M8 9a3 3 0 100-6 3 3 0 000 6zM8 11a6 6 0 016 6H2a6 6 0 016-6zM16 7a1 1 0 10-2 0v1h-1a1 1 0 100 2h1v1a1 1 0 102 0v-1h1a1 1 0 100-2h-1V7z" />
-						</svg>
-					</div>
-					<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
-						创建账号
-					</h1>
-					<p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
+		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center px-4 py-8 sm:py-12">
+			<AuthCard
+				title="创建账号"
+				icon={
+					<svg
+						className="w-6 h-6 text-white"
+						fill="currentColor"
+						viewBox="0 0 20 20"
+						aria-hidden="true"
+					>
+						<path d="M8 9a3 3 0 100-6 3 3 0 000 6zM8 11a6 6 0 016 6H2a6 6 0 016-6zM16 7a1 1 0 10-2 0v1h-1a1 1 0 100 2h1v1a1 1 0 102 0v-1h1a1 1 0 100-2h-1V7z" />
+					</svg>
+				}
+				description={
+					<>
 						已有账号？
 						<Link
 							href="/login"
@@ -95,8 +95,9 @@ export default function Register() {
 						>
 							立即登录
 						</Link>
-					</p>
-				</div>
+					</>
+				}
+			>
 				<form onSubmit={handleSubmit} className="space-y-4">
 					{error && (
 						<div
@@ -154,7 +155,7 @@ export default function Register() {
 						{loading ? "注册中..." : success ? "注册成功" : "注册"}
 					</button>
 				</form>
-			</div>
+			</AuthCard>
 		</div>
 	);
 }

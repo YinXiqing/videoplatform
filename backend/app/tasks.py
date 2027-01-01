@@ -10,7 +10,14 @@ from pathlib import Path
 
 from app.logger import logger
 from app.routes.video.helpers import get_ffmpeg_exe, get_ffprobe_exe
+from app.storage import (
+    StorageQuotaExceeded,
+    release_storage_reservation,
+    reserve_storage,
+)
 from config import settings
+
+SCRAPE_JOB_TIMEOUT_SECONDS = settings.SCRAPE_JOB_TIMEOUT_SECONDS
 
 
 async def _probe(src_path: str) -> dict:
@@ -152,11 +159,30 @@ async def transcode_hls(video_id: int, src_path: str):
             await db.commit()
             logger.info("transcode_skipped_ready", video_id=video_id)
             return
-        await db.execute(
-            update(Video).where(Video.id == video_id)
-            .values(transcode_status="processing", transcode_progress=0,
-                    transcode_error=None)
-        )
+        if not Path(src_path).is_file():
+            video.transcode_status = "failed"
+            video.transcode_progress = 0
+            video.transcode_error = "源视频文件不存在，无法转码。"
+            await db.commit()
+            logger.warning("hls_transcode_source_missing",
+                           video_id=video_id, src=src_path)
+            return
+        try:
+            reservation_token = await asyncio.to_thread(
+                reserve_storage, settings.MAX_UPLOAD_SIZE * 2
+            )
+        except StorageQuotaExceeded as e:
+            video.transcode_status = "failed"
+            video.transcode_progress = 0
+            video.transcode_error = str(e)
+            await db.commit()
+            logger.warning("hls_transcode_storage_quota_exceeded",
+                           video_id=video_id, error=str(e))
+            return
+        video.storage_reservation_token = reservation_token
+        video.transcode_status = "processing"
+        video.transcode_progress = 0
+        video.transcode_error = None
         await db.commit()
 
     # 进度上报：ffmpeg 线程 → 事件循环，节流（≥2s 且进度递增）写库
@@ -198,17 +224,31 @@ async def transcode_hls(video_id: int, src_path: str):
             video.transcode_error = None
             await db.commit()
             logger.info("transcode_discarded_rejected", video_id=video_id)
-            return
-        await db.execute(
-            update(Video).where(Video.id == video_id)
-            .values(
-                hls_ready=ok,
-                transcode_progress=100 if ok else 0,
-                transcode_status="ready" if ok else "failed",
-                transcode_error=None if ok else "转码失败，请重试。",
+        else:
+            await db.execute(
+                update(Video).where(Video.id == video_id)
+                .values(
+                    hls_ready=ok,
+                    transcode_progress=100 if ok else 0,
+                    transcode_status="ready" if ok else "failed",
+                    transcode_error=None if ok else "转码失败，请重试。",
+                )
             )
-        )
-        await db.commit()
+            await db.commit()
+
+    try:
+        await asyncio.to_thread(release_storage_reservation, reservation_token)
+    except Exception as e:
+        logger.warning("transcode_storage_reservation_release_failed",
+                       video_id=video_id, reservation=reservation_token,
+                       error=str(e))
+    else:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(Video).where(Video.id == video_id)
+                .values(storage_reservation_token=None)
+            )
+            await db.commit()
 
     if ok:
         logger.info("hls_ready", video_id=video_id)
@@ -223,10 +263,168 @@ async def download_scraped_video(scraped_id: int, source_url: str):
     await _run_download(scraped_id, source_url)
 
 
+async def recover_stale_background_jobs() -> int:
+    """Fail only jobs whose queue timestamp or heartbeat has expired."""
+    from datetime import datetime, timedelta, timezone
+    import shutil
+
+    from sqlalchemy import or_, select, update
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapeAttempt, ScrapedVideoInfo, Video
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    stale_before = now - timedelta(
+        seconds=settings.SCRAPE_JOB_TIMEOUT_SECONDS
+        + settings.SCRAPE_JOB_RECOVERY_GRACE_SECONDS
+    )
+    stale_download_ids = []
+    recovered = 0
+    async with AsyncSessionLocal() as db:
+        attempts = (await db.execute(
+            select(ScrapeAttempt)
+            .where(
+                ScrapeAttempt.status == "running",
+                or_(
+                    ScrapeAttempt.heartbeat_at < stale_before,
+                    (ScrapeAttempt.heartbeat_at.is_(None)
+                     & (ScrapeAttempt.started_at < stale_before)),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )).scalars().all()
+        stale_attempt_ids = set()
+        for attempt in attempts:
+            stale_attempt_ids.add(attempt.scraped_id)
+            attempt.status = "failed"
+            attempt.error_code = "worker_interrupted"
+            attempt.error_message = "下载任务长时间没有心跳，已标记为失败"
+            attempt.finished_at = now
+
+        active_attempt_ids = set((await db.execute(
+            select(ScrapeAttempt.scraped_id)
+            .where(
+                ScrapeAttempt.status == "running",
+                or_(
+                    ScrapeAttempt.heartbeat_at >= stale_before,
+                    (ScrapeAttempt.heartbeat_at.is_(None)
+                     & (ScrapeAttempt.started_at >= stale_before)),
+                ),
+            )
+        )).scalars().all())
+        queued = (await db.execute(
+            select(ScrapedVideoInfo)
+            .where(
+                ScrapedVideoInfo.download_status == "downloading",
+                or_(
+                    ScrapedVideoInfo.download_queued_at <= stale_before,
+                    ScrapedVideoInfo.download_queued_at.is_(None),
+                    ScrapedVideoInfo.id.in_(stale_attempt_ids),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )).scalars().all()
+        for scraped in queued:
+            if scraped.id in active_attempt_ids:
+                continue
+            scraped.download_status = "failed"
+            scraped.download_progress = 0
+            scraped.download_queued_at = None
+            scraped.pipeline_state = "failed"
+            scraped.error_code = "worker_interrupted"
+            scraped.error_message = "下载任务长时间没有进展，请重试"
+            stale_download_ids.append(scraped.id)
+            recovered += 1
+
+        stale_transcodes = (await db.execute(
+            select(Video)
+            .where(
+                Video.transcode_status == "processing",
+                Video.updated_at < stale_before,
+            )
+            .with_for_update(skip_locked=True)
+        )).scalars().all()
+        stale_video_ids = []
+        for video in stale_transcodes:
+            video.transcode_status = "failed"
+            video.transcode_progress = 0
+            video.transcode_error = "转码任务长时间没有进展，请重试。"
+            stale_video_ids.append(video.id)
+            recovered += 1
+
+        def remove_hls_directory(entity_id: int, kind: str) -> None:
+            hls_dir = settings.UPLOAD_FOLDER / "hls" / str(entity_id)
+            if not hls_dir.exists():
+                return
+            try:
+                shutil.rmtree(hls_dir)
+            except OSError as e:
+                logger.warning(
+                    "stale_hls_cleanup_failed",
+                    entity_id=entity_id,
+                    kind=kind,
+                    path=str(hls_dir),
+                    error=str(e),
+                )
+
+        for scraped_id in stale_download_ids:
+            mp4_path = settings.UPLOAD_FOLDER / f"scraped_{scraped_id}.mp4"
+            if mp4_path.exists():
+                try:
+                    mp4_path.unlink()
+                except OSError as e:
+                    logger.warning(
+                        "stale_scrape_file_cleanup_failed",
+                        scraped_id=scraped_id,
+                        path=str(mp4_path),
+                        error=str(e),
+                    )
+            remove_hls_directory(scraped_id, "scraped_video")
+        for video_id in stale_video_ids:
+            remove_hls_directory(video_id, "video")
+
+        reservations_to_release = [
+            ("attempt", attempt.id, attempt.storage_reservation_token)
+            for attempt in (await db.execute(
+                select(ScrapeAttempt).where(
+                    ScrapeAttempt.status != "running",
+                    ScrapeAttempt.storage_reservation_token.is_not(None),
+                ).with_for_update(skip_locked=True)
+            )).scalars().all()
+        ]
+        reservations_to_release.extend(
+            ("video", video.id, video.storage_reservation_token)
+            for video in (await db.execute(
+                select(Video).where(
+                    Video.transcode_status != "processing",
+                    Video.storage_reservation_token.is_not(None),
+                ).with_for_update(skip_locked=True)
+            )).scalars().all()
+        )
+        await db.commit()
+    for kind, entity_id, token in reservations_to_release:
+        try:
+            await asyncio.to_thread(release_storage_reservation, token)
+        except Exception as e:
+            logger.warning("stale_storage_reservation_release_failed",
+                           reservation=token, error=str(e))
+            continue
+        model = ScrapeAttempt if kind == "attempt" else Video
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(model)
+                .where(model.id == entity_id,
+                       model.storage_reservation_token == token)
+                .values(storage_reservation_token=None)
+            )
+            await db.commit()
+    return recovered
+
+
 async def sync_due_scrape_sources() -> int:
     """同步到期的已启用来源；供 ARQ cron 调用。"""
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
     from app.database import AsyncSessionLocal
     from app.models import ScrapeSource, ScrapedVideoInfo
     from app.routes.admin.scrape_adapters import canonicalize_url, discover_source
@@ -256,8 +454,23 @@ async def sync_due_scrape_sources() -> int:
                         ((ScrapedVideoInfo.canonical_url.is_(None)) & (ScrapedVideoInfo.source_url == url))
                     ))).scalar_one_or_none()
                     if not existing:
-                        db.add(ScrapedVideoInfo(source_url=url, canonical_url=url, source_id=source.id,
-                                                title=entry.get("title") or "Untitled"))
+                        try:
+                            async with db.begin_nested():
+                                db.add(ScrapedVideoInfo(
+                                    source_url=url,
+                                    canonical_url=url,
+                                    source_id=source.id,
+                                    title=entry.get("title") or "Untitled",
+                                ))
+                                await db.flush()
+                        except IntegrityError:
+                            existing = (await db.execute(
+                                select(ScrapedVideoInfo.id).where(
+                                    ScrapedVideoInfo.canonical_url == url
+                                )
+                            )).scalar_one_or_none()
+                            if existing is None:
+                                raise
                 source.last_synced_at = now
                 source.last_error = None
                 synced += 1

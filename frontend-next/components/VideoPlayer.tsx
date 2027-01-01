@@ -201,9 +201,8 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 	};
 
 	return (
-		<div className="grid grid-cols-1 lg:grid-cols-[1fr_400px] gap-4 sm:gap-6 lg:gap-8">
-			{" "}
-			<div>
+		<div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:gap-8 2xl:grid-cols-[minmax(0,1fr)_24rem]">
+			<div className="min-w-0 lg:col-start-1 lg:row-start-1">
 				{" "}
 				<div className="bg-black rounded-xl overflow-hidden aspect-video relative">
 					{" "}
@@ -313,53 +312,132 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 						</>
 					)}
 				</div>
-				<div>
-					<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm mt-4 p-6">
-						<h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 mb-3">
+				<div className="min-w-0">
+					<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm mt-4 p-4 sm:p-6">
+						<h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-gray-100 break-words">
 							{video.title}
 						</h1>
 
-						<div className="flex items-center justify-between mb-4">
-							<div className="flex items-center text-sm text-gray-500 dark:text-gray-400 gap-3">
-								<span>{fmt(video.view_count)} 次观看</span>
-								<span>•</span>
-								<span>{video.created_at.slice(0, 10)}</span>
-								<span>•</span>
-								<span>{dur(video.duration)}</span>
+						<div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-gray-400">
+							<span>{fmt(video.view_count)} 次观看</span>
+							<span>{video.created_at.slice(0, 10)}</span>
+							{video.duration ? <span>{dur(video.duration)}</span> : null}
+						</div>
+
+						<div className="mt-4 flex flex-col gap-4 border-y border-gray-100 py-4 dark:border-gray-800 sm:flex-row sm:items-center sm:justify-between">
+							<div className="flex min-w-0 items-center gap-3">
+								<div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary-100">
+									<span className="text-lg font-medium text-primary-700">
+										{video.author?.charAt(0).toUpperCase() || "U"}
+									</span>
+								</div>
+								<div className="min-w-0">
+									<p className="truncate font-medium text-gray-900 dark:text-gray-100">
+										{video.author || "未知用户"}
+									</p>
+									<p className="text-xs text-gray-400 dark:text-gray-500">
+										{followerCount} 位粉丝
+									</p>
+								</div>
+								{user?.id !== video.user_id && (
+									<button
+										onClick={
+											user
+												? toggleFollow
+												: () =>
+														router.push(
+															`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+														)
+										}
+										className={`min-h-10 shrink-0 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${following ? "bg-gray-100 dark:bg-[#2a2a2a] text-gray-600 dark:text-gray-400" : "bg-primary-600 text-white hover:bg-primary-700"}`}
+									>
+										{following ? "已订阅" : "订阅"}
+									</button>
+								)}
 							</div>
 
-							<div className="flex items-center gap-2">
-								<button
-									onClick={
-										user
-											? toggleFavorite
-											: () =>
-													router.push(
+							<fieldset className="m-0 min-w-0 border-0 p-0">
+								<legend className="sr-only">视频操作</legend>
+								<div className="flex flex-wrap items-center gap-2">
+									<button
+										onClick={
+											user
+												? toggleFavorite
+												: () =>
+														router.push(
+															`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+														)
+										}
+										className={`flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors ${favorited ? "bg-red-50 dark:bg-red-900/20 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30" : "bg-gray-100 dark:bg-[#2a2a2a] text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-[#333]"}`}
+									>
+										<svg
+											className="w-4 h-4"
+											fill={favorited ? "currentColor" : "none"}
+											stroke="currentColor"
+											viewBox="0 0 24 24"
+										>
+											<path
+												strokeLinecap="round"
+												strokeLinejoin="round"
+												strokeWidth={2}
+												d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"
+											/>
+										</svg>
+										{favorited ? "已收藏" : "收藏"}
+									</button>
+
+									{user ? (
+										<a
+											href={`/api/video/download/${video.id}`}
+											className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg bg-gray-100 px-3 py-1.5 text-sm text-gray-700 transition-colors hover:bg-gray-200 dark:bg-[#2a2a2a] dark:text-gray-300 dark:hover:bg-[#333]"
+										>
+											<svg
+												className="w-4 h-4"
+												fill="none"
+												stroke="currentColor"
+												viewBox="0 0 24 24"
+											>
+												<path
+													strokeLinecap="round"
+													strokeLinejoin="round"
+													strokeWidth={2}
+													d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+												/>
+											</svg>
+											下载
+										</a>
+									) : (
+										<Link
+											href={`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`}
+											className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg bg-gray-100 px-3 py-1.5 text-sm text-gray-700 transition-colors hover:bg-gray-200 dark:bg-[#2a2a2a] dark:text-gray-300 dark:hover:bg-[#333]"
+										>
+											<svg
+												className="w-4 h-4"
+												fill="none"
+												stroke="currentColor"
+												viewBox="0 0 24 24"
+											>
+												<path
+													strokeLinecap="round"
+													strokeLinejoin="round"
+													strokeWidth={2}
+													d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+												/>
+											</svg>
+											下载
+										</Link>
+									)}
+
+									<button
+										type="button"
+										onClick={() =>
+											user
+												? setReportOpen(true)
+												: router.push(
 														`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
 													)
-									}
-									className={`flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors ${favorited ? "bg-red-50 dark:bg-red-900/20 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30" : "bg-gray-100 dark:bg-[#2a2a2a] text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-[#333]"}`}
-								>
-									<svg
-										className="w-4 h-4"
-										fill={favorited ? "currentColor" : "none"}
-										stroke="currentColor"
-										viewBox="0 0 24 24"
-									>
-										<path
-											strokeLinecap="round"
-											strokeLinejoin="round"
-											strokeWidth={2}
-											d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"
-										/>
-									</svg>
-									{favorited ? "已收藏" : "收藏"}
-								</button>
-
-								{user ? (
-									<a
-										href={`/api/video/download/${video.id}`}
-										className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-100 dark:bg-[#2a2a2a] hover:bg-gray-200 dark:hover:bg-[#333] text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-colors"
+										}
+										className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg bg-gray-100 px-3 py-1.5 text-sm text-gray-700 transition-colors hover:bg-gray-200 dark:bg-[#2a2a2a] dark:text-gray-300 dark:hover:bg-[#333]"
 									>
 										<svg
 											className="w-4 h-4"
@@ -371,60 +449,13 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 												strokeLinecap="round"
 												strokeLinejoin="round"
 												strokeWidth={2}
-												d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+												d="M3 21v-4m0 0V5a2 2 0 012-2h6.5l1 1H21l-3 6 3 6h-8.5l-1-1H5a2 2 0 00-2 2z"
 											/>
 										</svg>
-										下载
-									</a>
-								) : (
-									<Link
-										href={`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`}
-										className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-100 dark:bg-[#2a2a2a] hover:bg-gray-200 dark:hover:bg-[#333] text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-colors"
-									>
-										<svg
-											className="w-4 h-4"
-											fill="none"
-											stroke="currentColor"
-											viewBox="0 0 24 24"
-										>
-											<path
-												strokeLinecap="round"
-												strokeLinejoin="round"
-												strokeWidth={2}
-												d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
-											/>
-										</svg>
-										下载
-									</Link>
-								)}
-
-								<button
-									type="button"
-									onClick={() =>
-										user
-											? setReportOpen(true)
-											: router.push(
-													`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
-												)
-									}
-									className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-100 dark:bg-[#2a2a2a] hover:bg-gray-200 dark:hover:bg-[#333] text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-colors"
-								>
-									<svg
-										className="w-4 h-4"
-										fill="none"
-										stroke="currentColor"
-										viewBox="0 0 24 24"
-									>
-										<path
-											strokeLinecap="round"
-											strokeLinejoin="round"
-											strokeWidth={2}
-											d="M3 21v-4m0 0V5a2 2 0 012-2h6.5l1 1H21l-3 6 3 6h-8.5l-1-1H5a2 2 0 00-2 2z"
-										/>
-									</svg>
-									举报
-								</button>
-							</div>
+										举报
+									</button>
+								</div>
+							</fieldset>
 						</div>
 
 						{isAdmin() && video.status === "pending" && (
@@ -448,37 +479,6 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 								</div>
 							</div>
 						)}
-
-						<div className="flex items-center gap-3 pb-4 mb-4 border-b border-gray-100 dark:border-gray-800">
-							<div className="w-10 h-10 bg-primary-100 rounded-full flex items-center justify-center shrink-0">
-								<span className="text-lg font-medium text-primary-700">
-									{video.author?.charAt(0).toUpperCase() || "U"}
-								</span>
-							</div>
-							<div>
-								<p className="font-medium text-gray-900 dark:text-gray-100">
-									{video.author || "未知用户"}
-								</p>
-								<p className="text-xs text-gray-400 dark:text-gray-500">
-									{followerCount} 位粉丝
-								</p>
-							</div>
-							{user?.id !== video.user_id && (
-								<button
-									onClick={
-										user
-											? toggleFollow
-											: () =>
-													router.push(
-														`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
-													)
-									}
-									className={`shrink-0 px-3 py-1.5 text-sm rounded-lg font-medium transition-colors ${following ? "bg-gray-100 dark:bg-[#2a2a2a] text-gray-600 dark:text-gray-400" : "bg-primary-600 text-white hover:bg-primary-700"}`}
-								>
-									{following ? "已订阅" : "订阅"}
-								</button>
-							)}
-						</div>
 
 						{video.description && (
 							<p className="text-gray-600 dark:text-gray-400 whitespace-pre-wrap text-sm">
@@ -508,13 +508,20 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 							</div>
 						)}
 					</div>
-
-					<CommentsSection videoId={video.id} />
 				</div>
 			</div>
-			<div>
+
+			<aside
+				aria-label="相关推荐视频"
+				className="min-w-0 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start"
+			>
 				<RelatedVideos videos={relatedVideos} loading={relatedLoading} />
+			</aside>
+
+			<div className="min-w-0 lg:col-start-1 lg:row-start-2">
+				<CommentsSection videoId={video.id} />
 			</div>
+
 			{reportOpen && (
 				<div className="fixed inset-0 z-50 flex items-center justify-center p-4">
 					<div

@@ -5,17 +5,26 @@ from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
     _get_session, paginate, _ydlp_extract, _ydlp_discover,
-    _extract_91pn, _is_91pn_url, _validate_public_http_url,
+    _extract_91pn, _is_91pn_url, _validate_public_http_url, _fetch_public_bytes,
+    ScraperEgressPolicyError, _require_scraper_egress_proxy,
 )
+from app.routes.admin.scrape_adapters import canonicalize_url
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
-from sqlalchemy import select, or_, update, delete, func
+from sqlalchemy import select, update, func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 import aiohttp, aiofiles
 from app.deps import get_db, require_admin
 from app.models import User, Video, ScrapedVideoInfo, ScrapeAttempt
 from app.logger import logger
+from app.storage import (
+    StorageQuotaExceeded,
+    release_storage_reservation,
+    reserve_storage,
+)
 from config import settings
 
 router = APIRouter(tags=["admin"])
@@ -27,10 +36,31 @@ SCRAPE_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
 SCRAPE_EXTRACTOR_ARGS = {"youtube": {"skip": ["dash"]}}
 
 
+class ScrapeDownloadTooLarge(RuntimeError):
+    pass
+
+
+def _track_download_size(
+    downloaded_by_format: dict[str, int],
+    format_key: str,
+    downloaded_bytes: int,
+    max_bytes: int,
+) -> int:
+    downloaded_by_format[format_key] = max(
+        downloaded_by_format.get(format_key, 0), downloaded_bytes
+    )
+    total_downloaded = sum(downloaded_by_format.values())
+    if total_downloaded > max_bytes:
+        raise ScrapeDownloadTooLarge("下载超过允许的最大文件大小")
+    return total_downloaded
+
+
 def _friendly_scrape_error(e: Exception) -> str:
     """把 yt-dlp 的原始异常转成面向用户的中文提示（保留原始信息供排查）。"""
     msg = str(e)
     low = msg.lower()
+    if "scraper_egress_proxy" in low:
+        return msg
     if "cloudflare" in low or ("403" in msg and ("anti" in low or "bot" in low)):
         return "该网站启用了反爬保护（如 Cloudflare 人机验证），本工具不支持绕过，请更换视频来源"
     if "403" in msg:
@@ -47,33 +77,44 @@ def _friendly_scrape_error(e: Exception) -> str:
 async def _download_cover(scraped_id: int, cover_url: str, source_url: str) -> str | None:
     if not cover_url or not cover_url.startswith("http"):
         return None
-    ok, reason = await _validate_public_http_url(cover_url)
-    if not ok:
-        logger.warning("download_cover_ssrf_blocked", scraped_id=scraped_id, reason=reason)
-        return None
+    reservation_token = None
     try:
+        reservation_token = await asyncio.to_thread(
+            reserve_storage, 10 * 1024 * 1024
+        )
         ext = cover_url.split("?")[0].rsplit(".", 1)[-1].lower()
         if ext not in ("jpg", "jpeg", "png", "webp"):
             ext = "jpg"
         fname = f"cover_{scraped_id}.{ext}"
-        async with _get_session().get(cover_url,
-                             headers={"Referer": source_url or cover_url},
-                             ssl=False, max_redirects=5) as r:
-                content_type = r.headers.get("Content-Type", "")
-                if not content_type.startswith("image/"):
-                    logger.warning("download_cover_bad_content_type",
-                                   scraped_id=scraped_id, content_type=content_type)
-                    return None
-                content = await r.content.read(10 * 1024 * 1024 + 1)
-                if len(content) > 10 * 1024 * 1024:
-                    logger.warning("download_cover_too_large", scraped_id=scraped_id)
-                    return None
+        content, content_type, _ = await _fetch_public_bytes(
+            cover_url,
+            max_bytes=10 * 1024 * 1024,
+            max_redirects=5,
+            headers={"Referer": source_url or cover_url},
+        )
+        if not content_type.startswith("image/"):
+            logger.warning("download_cover_bad_content_type",
+                           scraped_id=scraped_id, content_type=content_type)
+            return None
         async with aiofiles.open(settings.UPLOAD_FOLDER / fname, "wb") as f:
             await f.write(content)
         return fname
     except Exception as e:
         logger.warning("download_cover_failed", scraped_id=scraped_id, error=str(e))
         return None
+    finally:
+        if reservation_token:
+            try:
+                await asyncio.to_thread(
+                    release_storage_reservation, reservation_token
+                )
+            except Exception as e:
+                logger.warning(
+                    "scrape_cover_reservation_release_failed",
+                    scraped_id=scraped_id,
+                    reservation=reservation_token,
+                    error=str(e),
+                )
 
 
 class ScrapeIn(BaseModel):
@@ -95,6 +136,8 @@ async def discover_scrape_list(data: DiscoverIn, _: User = Depends(require_admin
     loop = asyncio.get_running_loop()
     try:
         title, entries = await loop.run_in_executor(None, _ydlp_discover, url, data.limit)
+    except ScraperEgressPolicyError as e:
+        raise HTTPException(503, str(e)) from e
     except Exception as e:
         raise HTTPException(500, _friendly_scrape_error(e))
 
@@ -114,17 +157,25 @@ async def scrape_video(data: ScrapeIn, db: AsyncSession = Depends(get_db),
     ok, reason = await _validate_public_http_url(url)
     if not ok:
         raise HTTPException(400, reason)
-    existing = (await db.execute(select(ScrapedVideoInfo).where(ScrapedVideoInfo.source_url == url))).scalar_one_or_none()
+    canonical_url = canonicalize_url(url)
+    existing = (await db.execute(select(ScrapedVideoInfo).where(
+        (ScrapedVideoInfo.canonical_url == canonical_url) |
+        ((ScrapedVideoInfo.canonical_url.is_(None)) & (ScrapedVideoInfo.source_url == url))
+    ))).scalar_one_or_none()
     if existing:
         raise HTTPException(409, "该 URL 已抓取过")
     loop = asyncio.get_running_loop()
     try:
+        if not _is_91pn_url(url):
+            _require_scraper_egress_proxy()
         if _is_91pn_url(url):
             title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                 None, _extract_91pn, url)
         else:
             title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                 None, _ydlp_extract, url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
+    except ScraperEgressPolicyError as e:
+        raise HTTPException(503, str(e)) from e
     except Exception as e:
         raise HTTPException(500, _friendly_scrape_error(e))
 
@@ -135,9 +186,19 @@ async def scrape_video(data: ScrapeIn, db: AsyncSession = Depends(get_db),
     scraped = ScrapedVideoInfo(source_url=url, title=title, description="",
                                video_url=video_url, cover_url=cover_url, duration=duration,
                                tags="", http_headers=json.dumps(http_headers) if http_headers else None,
-                               is_m3u8=is_m3u8, resolution=resolution)
+                               is_m3u8=is_m3u8, resolution=resolution,
+                               canonical_url=canonical_url)
     db.add(scraped)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as e:
+        await db.rollback()
+        existing = (await db.execute(select(ScrapedVideoInfo.id).where(
+            ScrapedVideoInfo.canonical_url == canonical_url
+        ))).scalar_one_or_none()
+        if existing:
+            raise HTTPException(409, "该 URL 已抓取过") from e
+        raise
     await db.refresh(scraped)
 
     return {"message": "视频信息抓取成功",
@@ -154,7 +215,24 @@ class BatchScrapeIn(BaseModel):
 @router.post("/scrape/batch")
 async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(get_db),
                               admin: User = Depends(require_admin)):
-    urls = [u.strip() for u in data.urls if u.strip()][:50]
+    urls = []
+    canonical_by_url = {}
+    seen_canonical = set()
+    for raw_url in data.urls:
+        url = raw_url.strip()
+        if not url:
+            continue
+        try:
+            canonical_url = canonicalize_url(url)
+        except ValueError:
+            canonical_url = url
+        if canonical_url in seen_canonical:
+            continue
+        seen_canonical.add(canonical_url)
+        urls.append(url)
+        canonical_by_url[url] = canonical_url
+        if len(urls) == 50:
+            break
     if not urls:
         raise HTTPException(400, "没有提供有效的 URL")
     # SSRF 防护：先剔除非法/内网 URL，逐条给出原因，不阻塞其余合法 URL
@@ -166,10 +244,30 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
             valid_urls.append(u)
         else:
             invalid_details.append({"url": u[:200], "reason": reason})
-    existing_urls = set((await db.execute(
-        select(ScrapedVideoInfo.source_url).where(ScrapedVideoInfo.source_url.in_(valid_urls))
+    if any(not _is_91pn_url(url) for url in valid_urls):
+        try:
+            _require_scraper_egress_proxy()
+        except ScraperEgressPolicyError as e:
+            raise HTTPException(503, str(e)) from e
+    candidate_canonicals = [canonical_by_url[url] for url in valid_urls]
+    existing_canonicals = set((await db.execute(
+        select(ScrapedVideoInfo.canonical_url).where(
+            ScrapedVideoInfo.canonical_url.in_(candidate_canonicals)
+        )
     )).scalars().all())
-    urls = [u for u in valid_urls if u not in existing_urls]
+    existing_sources = set((await db.execute(
+        select(ScrapedVideoInfo.source_url).where(
+            ScrapedVideoInfo.source_url.in_(valid_urls)
+        )
+    )).scalars().all())
+    duplicate_urls = [
+        url for url in valid_urls
+        if canonical_by_url[url] in existing_canonicals or url in existing_sources
+    ]
+    urls = [
+        url for url in valid_urls
+        if canonical_by_url[url] not in existing_canonicals and url not in existing_sources
+    ]
     if not urls and not invalid_details:
         raise HTTPException(409, "所有 URL 均已抓取过")
     loop = asyncio.get_running_loop()
@@ -178,6 +276,8 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
     async def scrape_one(url: str):
         async with sem:
             try:
+                if not _is_91pn_url(url):
+                    _require_scraper_egress_proxy()
                 if _is_91pn_url(url):
                     title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
                         None, _extract_91pn, url)
@@ -190,7 +290,8 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
                 return ScrapedVideoInfo(source_url=url, title=title, description="",
                                         video_url=video_url, cover_url=cover_url, duration=duration, tags="",
                                         http_headers=json.dumps(http_headers) if http_headers else None,
-                                        is_m3u8=is_m3u8, resolution=resolution), None
+                                        is_m3u8=is_m3u8, resolution=resolution,
+                                        canonical_url=canonical_by_url[url]), None
             except Exception as e:
                 logger.warning("batch_scrape_one_failed", url=url[:120], error=str(e))
                 return None, _friendly_scrape_error(e)
@@ -198,14 +299,32 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
     results = await asyncio.gather(*[scrape_one(u) for u in urls])
     success = 0
     failed_details = list(invalid_details)
+    failed_details.extend(
+        {"url": url[:200], "reason": "该 URL 已抓取过"}
+        for url in duplicate_urls
+    )
     for (item, err), u in zip(results, urls):
         if item:
-            db.add(item)
-            success += 1
+            try:
+                async with db.begin_nested():
+                    db.add(item)
+                    await db.flush()
+                success += 1
+            except IntegrityError:
+                existing = (await db.execute(select(ScrapedVideoInfo.id).where(
+                    ScrapedVideoInfo.canonical_url == item.canonical_url
+                ))).scalar_one_or_none()
+                if existing:
+                    failed_details.append({
+                        "url": u[:200],
+                        "reason": "该 URL 已被其他请求抓取",
+                    })
+                else:
+                    raise
         else:
             failed_details.append({"url": u[:200], "reason": err})
     await db.commit()
-    failed = len(urls) - success + len(invalid_details)
+    failed = len(urls) - success + len(invalid_details) + len(duplicate_urls)
     return {"message": f"批量抓取完成：成功 {success} 个，失败 {failed} 个",
             "success": success, "failed": failed, "failed_details": failed_details}
 
@@ -273,7 +392,10 @@ class ScrapedUpdate(BaseModel):
 
 async def _run_download(scraped_id: int, source_url: str):
     try:
-        await asyncio.wait_for(_do_download(scraped_id, source_url), timeout=7200)
+        await asyncio.wait_for(
+            _do_download(scraped_id, source_url),
+            timeout=settings.SCRAPE_JOB_TIMEOUT_SECONDS,
+        )
     except asyncio.TimeoutError:
         logger.warning("scraper_download_timeout", scraped_id=scraped_id)
         # 清理半成品（部分下载的 mp4 / 未完成的 HLS 目录），与失败分支保持一致
@@ -287,6 +409,7 @@ async def _run_download(scraped_id: int, source_url: str):
         async with AsyncSessionLocal() as db:
             await db.execute(update(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id)
                              .values(download_status="failed", download_progress=0,
+                                     download_queued_at=None,
                                      pipeline_state="failed", error_code="download_timeout",
                                      error_message="Download timed out"))
             await db.execute(update(ScrapeAttempt).where(
@@ -306,23 +429,42 @@ async def _do_download(scraped_id: int, source_url: str):
     hls_dir = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
 
     async def set_state(progress: int, status: str = "downloading"):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         async with AsyncSessionLocal() as db:
             await db.execute(update(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id)
                              .values(download_progress=progress, download_status=status))
             await db.execute(update(ScrapeAttempt).where(ScrapeAttempt.id == attempt_id)
-                             .values(progress=progress))
+                             .values(progress=progress, heartbeat_at=now))
             await db.commit()
 
     async with AsyncSessionLocal() as db:
-        attempt = ScrapeAttempt(scraped_id=scraped_id, phase="download", status="running")
+        scraped = (await db.execute(
+            select(ScrapedVideoInfo)
+            .where(ScrapedVideoInfo.id == scraped_id)
+            .with_for_update()
+        )).scalar_one_or_none()
+        if not scraped or scraped.download_status != "downloading":
+            logger.info("scraper_download_skipped_stale_job", scraped_id=scraped_id)
+            return
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        attempt = ScrapeAttempt(
+            scraped_id=scraped_id,
+            phase="download",
+            status="running",
+            heartbeat_at=now,
+        )
         db.add(attempt)
-        await db.execute(update(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id).values(
-            pipeline_state="downloading", error_code=None, error_message=None))
+        scraped.download_queued_at = None
+        scraped.pipeline_state = "downloading"
+        scraped.error_code = None
+        scraped.error_message = None
         await db.commit()
         await db.refresh(attempt)
         attempt_id = attempt.id
 
+    reservation_token = None
     try:
+        _require_scraper_egress_proxy()
         loop = asyncio.get_running_loop()
         download_url = source_url
         if _is_91pn_url(source_url):
@@ -332,11 +474,32 @@ async def _do_download(scraped_id: int, source_url: str):
             if not media_ok:
                 raise RuntimeError(f"抓取到的视频地址不安全: {media_reason}")
         progress_state = {"val": 0}
+        downloaded_by_format = {}
+        max_download_size = settings.MAX_SCRAPE_DOWNLOAD_SIZE
+        reservation_token = await asyncio.to_thread(
+            reserve_storage, max_download_size * 2
+        )
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(ScrapeAttempt).where(ScrapeAttempt.id == attempt_id)
+                .values(storage_reservation_token=reservation_token)
+            )
+            await db.commit()
 
         def progress_hook(d):
             if d["status"] == "downloading":
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                info = d.get("info_dict") or {}
+                format_key = str(
+                    info.get("format_id") or d.get("filename") or "download"
+                )
                 done = d.get("downloaded_bytes") or 0
+                _track_download_size(
+                    downloaded_by_format,
+                    format_key,
+                    done,
+                    max_download_size,
+                )
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 if total > 0:
                     pct = min(int(done / total * 75), 75)
                     if pct > progress_state["val"]:
@@ -348,6 +511,8 @@ async def _do_download(scraped_id: int, source_url: str):
             "outtmpl": str(mp4_path),
             "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
             "merge_output_format": "mp4",
+            "max_filesize": max_download_size,
+            "concurrent_fragment_downloads": 1,
             "socket_timeout": 30,
             "progress_hooks": [progress_hook],
         }
@@ -362,6 +527,10 @@ async def _do_download(scraped_id: int, source_url: str):
                 ydl.download([download_url])
 
         await loop.run_in_executor(None, _download)
+        if not mp4_path.is_file():
+            raise RuntimeError("下载完成但文件不存在")
+        if mp4_path.stat().st_size > max_download_size:
+            raise ScrapeDownloadTooLarge("下载超过允许的最大文件大小")
         await set_state(80)
 
         hls_dir.mkdir(parents=True, exist_ok=True)
@@ -373,7 +542,7 @@ async def _do_download(scraped_id: int, source_url: str):
         async with AsyncSessionLocal() as db:
             await db.execute(update(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id).values(
                 download_status="done", download_progress=100, local_filename=mp4_name,
-                pipeline_state="ready",
+                download_queued_at=None, pipeline_state="ready",
             ))
             await db.execute(update(ScrapeAttempt).where(ScrapeAttempt.id == attempt_id).values(
                 status="succeeded", progress=100,
@@ -385,20 +554,65 @@ async def _do_download(scraped_id: int, source_url: str):
         shutil.rmtree(hls_dir, ignore_errors=True)
         if mp4_path.exists():
             mp4_path.unlink(missing_ok=True)
-        error_code = "hls_failed" if "ffmpeg" in str(e).lower() or "切片" in str(e) else "download_failed"
+        if isinstance(e, StorageQuotaExceeded):
+            error_code = "storage_quota_exceeded"
+        elif isinstance(e, ScrapeDownloadTooLarge):
+            error_code = "download_too_large"
+        elif "ffmpeg" in str(e).lower() or "切片" in str(e):
+            error_code = "hls_failed"
+        else:
+            error_code = "download_failed"
         async with AsyncSessionLocal() as db:
             await db.execute(update(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id).values(
                 download_status="failed", download_progress=0, pipeline_state="failed",
+                download_queued_at=None,
                 error_code=error_code, error_message=str(e)[:1000]))
             await db.execute(update(ScrapeAttempt).where(ScrapeAttempt.id == attempt_id).values(
                 status="failed", progress=0, error_code=error_code,
                 error_message=str(e)[:1000],
                 finished_at=datetime.now(timezone.utc).replace(tzinfo=None)))
             await db.commit()
+    finally:
+        if reservation_token:
+            try:
+                await asyncio.to_thread(
+                    release_storage_reservation, reservation_token
+                )
+            except Exception as e:
+                logger.warning(
+                    "scrape_storage_reservation_release_failed",
+                    scraped_id=scraped_id,
+                    reservation=reservation_token,
+                    error=str(e),
+                )
+            else:
+                try:
+                    async with AsyncSessionLocal() as db:
+                        await db.execute(
+                            update(ScrapeAttempt)
+                            .where(
+                                ScrapeAttempt.id == attempt_id,
+                                ScrapeAttempt.storage_reservation_token
+                                == reservation_token,
+                            )
+                            .values(storage_reservation_token=None)
+                        )
+                        await db.commit()
+                except Exception as e:
+                    logger.warning(
+                        "scrape_storage_reservation_state_cleanup_failed",
+                        scraped_id=scraped_id,
+                        reservation=reservation_token,
+                        error=str(e),
+                    )
 
 
 @router.post("/scraped/{scraped_id}/download")
 async def start_download(scraped_id: int, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    try:
+        _require_scraper_egress_proxy()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e)) from e
     # SELECT FOR UPDATE 防止并发重复启动
     scraped = (await db.execute(
         select(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id).with_for_update()
@@ -412,6 +626,7 @@ async def start_download(scraped_id: int, db: AsyncSession = Depends(get_db), _:
     scraped.download_status = "downloading"
     scraped.download_progress = 0
     scraped.pipeline_state = "queued"
+    scraped.download_queued_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.commit()
     attempt_count = (await db.execute(
         select(func.count()).select_from(ScrapeAttempt)
@@ -425,6 +640,7 @@ async def start_download(scraped_id: int, db: AsyncSession = Depends(get_db), _:
         scraped.download_status = "failed"
         scraped.download_progress = 0
         scraped.pipeline_state = "failed"
+        scraped.download_queued_at = None
         scraped.error_code = "queue_unavailable"
         scraped.error_message = str(e)[:1000]
         await db.commit()
@@ -442,20 +658,50 @@ async def get_progress(scraped_id: int, db: AsyncSession = Depends(get_db), _: U
             "error_code": scraped.error_code, "error_message": scraped.error_message}
 
 
+async def _attach_scraped_hls(scraped_id: int, video: Video, db: AsyncSession) -> None:
+    src_hls = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
+    dst_hls = settings.UPLOAD_FOLDER / "hls" / str(video.id)
+    if src_hls.exists() and not dst_hls.exists():
+        shutil.move(str(src_hls), str(dst_hls))
+    if dst_hls.exists() and not video.hls_ready:
+        video.hls_ready = True
+        await db.commit()
+        await db.refresh(video)
+
+
 @router.post("/scraped/{scraped_id}/import", status_code=201)
-async def import_scraped_video(scraped_id: int, data: ImportIn = ImportIn(),
+async def import_scraped_video(scraped_id: int, response: Response,
+                               data: ImportIn = ImportIn(),
                                db: AsyncSession = Depends(get_db), admin: User = Depends(require_admin)):
-    scraped = await db.get(ScrapedVideoInfo, scraped_id)
+    scraped = (await db.execute(
+        select(ScrapedVideoInfo)
+        .where(ScrapedVideoInfo.id == scraped_id)
+        .with_for_update()
+    )).scalar_one_or_none()
     if not scraped:
         raise HTTPException(404)
+    if scraped.video_id is not None:
+        video = (await db.execute(
+            select(Video)
+            .options(selectinload(Video.author_rel), selectinload(Video.category_rel))
+            .where(Video.id == scraped.video_id)
+        )).scalar_one_or_none()
+        if not video:
+            raise HTTPException(409, "已发布记录关联的视频不存在")
+        await _attach_scraped_hls(scraped_id, video, db)
+        response.status_code = 200
+        return {"message": "视频已发布", "video": video.to_dict()}
     if scraped.download_status != "done":
         raise HTTPException(400, "请先下载视频")
+    if not scraped.local_filename:
+        raise HTTPException(409, "下载文件不存在，请重新下载")
 
     mp4_path = settings.UPLOAD_FOLDER / scraped.local_filename
+    if not mp4_path.is_file():
+        raise HTTPException(409, "下载文件不存在，请重新下载")
     duration, width, height = 0, 0, 0
-    if mp4_path.exists():
-        from app.routes.video.helpers import _probe_media
-        width, height, duration = await _probe_media(mp4_path)
+    from app.routes.video.helpers import _probe_media
+    width, height, duration = await _probe_media(mp4_path)
 
     cover_value = scraped.cover_url
     if cover_value and cover_value.startswith("http"):
@@ -470,26 +716,20 @@ async def import_scraped_video(scraped_id: int, data: ImportIn = ImportIn(),
         tags=scraped.tags or "", page_url=scraped.source_url,
         cover_image=cover_value, duration=duration,
         hls_ready=False,
-        user_id=admin.id, status="approved",
+        user_id=admin.id, author_rel=admin, status="approved",
         filename=scraped.local_filename,
         file_size=mp4_path.stat().st_size if mp4_path.exists() else 0,
         width=width, height=height,
         source_url=None,
     )
     db.add(video)
+    await db.flush()
     scraped.status = "published"
-    await db.commit()
-    await db.refresh(video)
     scraped.video_id = video.id
     await db.commit()
+    await db.refresh(video)
 
-    src_hls = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
-    dst_hls = settings.UPLOAD_FOLDER / "hls" / str(video.id)
-    if src_hls.exists() and not dst_hls.exists():
-        shutil.move(str(src_hls), str(dst_hls))
-        await db.execute(update(Video).where(Video.id == video.id).values(hls_ready=True))
-        await db.commit()
-        await db.refresh(video)
+    await _attach_scraped_hls(scraped_id, video, db)
 
     return {"message": "Video published successfully", "video": video.to_dict()}
 
@@ -508,25 +748,34 @@ async def update_scraped(scraped_id: int, data: ScrapedUpdate,
     return {"message": "Updated", "title": scraped.title, "description": scraped.description}
 
 
-@router.delete("/scraped/{scraped_id}")
-async def delete_scraped(scraped_id: int, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    scraped = await db.get(ScrapedVideoInfo, scraped_id)
-    if not scraped:
-        raise HTTPException(404)
-    # 已发布的记录：原片/封面文件已归导入后的 Video 所有，删除抓取记录时不能连带删除
+def _remove_scraped_files(scraped: ScrapedVideoInfo) -> None:
     published = scraped.status == "published"
     if scraped.local_filename and not published:
-        p = settings.UPLOAD_FOLDER / scraped.local_filename
-        if p.exists():
-            p.unlink(missing_ok=True)
-    hls_dir = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
+        path = settings.UPLOAD_FOLDER / scraped.local_filename
+        if path.exists():
+            path.unlink(missing_ok=True)
+    hls_dir = settings.UPLOAD_FOLDER / "hls" / str(scraped.id)
     if hls_dir.exists():
         shutil.rmtree(hls_dir, ignore_errors=True)
     cover = scraped.cover_url
     if cover and not cover.startswith("http") and not published:
-        p = settings.UPLOAD_FOLDER / cover
-        if p.exists():
-            p.unlink(missing_ok=True)
+        path = settings.UPLOAD_FOLDER / cover
+        if path.exists():
+            path.unlink(missing_ok=True)
+
+
+@router.delete("/scraped/{scraped_id}")
+async def delete_scraped(scraped_id: int, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    scraped = (await db.execute(
+        select(ScrapedVideoInfo)
+        .where(ScrapedVideoInfo.id == scraped_id)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if not scraped:
+        raise HTTPException(404)
+    if scraped.download_status == "downloading":
+        raise HTTPException(409, "下载中的记录不能删除")
+    _remove_scraped_files(scraped)
     await db.delete(scraped)
     await db.commit()
     return {"message": "Deleted"}
@@ -538,9 +787,14 @@ class BatchIds(BaseModel):
 
 @router.post("/scraped/batch-download")
 async def batch_download_scraped(data: BatchIds, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+    try:
+        _require_scraper_egress_proxy()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e)) from e
     items = (await db.execute(select(ScrapedVideoInfo).where(
         ScrapedVideoInfo.id.in_(data.video_ids),
-        ScrapedVideoInfo.download_status.in_(["none", "failed"])))).scalars().all()
+        ScrapedVideoInfo.download_status.in_(["none", "failed"]))
+        .with_for_update())).scalars().all()
     attempt_counts = {}
     for s in items:
         attempt_counts[s.id] = (await db.execute(
@@ -550,6 +804,7 @@ async def batch_download_scraped(data: BatchIds, db: AsyncSession = Depends(get_
         s.download_status = "downloading"
         s.download_progress = 0
         s.pipeline_state = "queued"
+        s.download_queued_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.commit()
 
     started = 0
@@ -563,6 +818,7 @@ async def batch_download_scraped(data: BatchIds, db: AsyncSession = Depends(get_
             s.download_status = "failed"
             s.download_progress = 0
             s.pipeline_state = "failed"
+            s.download_queued_at = None
             s.error_code = "queue_unavailable"
             s.error_message = str(e)[:1000]
     await db.commit()
@@ -572,9 +828,18 @@ async def batch_download_scraped(data: BatchIds, db: AsyncSession = Depends(get_
 
 @router.post("/scraped/batch-delete")
 async def batch_delete_scraped(data: BatchIds, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    result = await db.execute(delete(ScrapedVideoInfo).where(ScrapedVideoInfo.id.in_(data.video_ids)))
+    items = (await db.execute(
+        select(ScrapedVideoInfo)
+        .where(ScrapedVideoInfo.id.in_(data.video_ids))
+        .with_for_update()
+    )).scalars().all()
+    if any(item.download_status == "downloading" for item in items):
+        raise HTTPException(409, "下载中的记录不能删除")
+    for item in items:
+        _remove_scraped_files(item)
+        await db.delete(item)
     await db.commit()
-    return {"message": f"成功删除 {result.rowcount} 条记录", "success_count": result.rowcount}
+    return {"message": f"成功删除 {len(items)} 条记录", "success_count": len(items)}
 
 
 # ── M3U8 代理 ──

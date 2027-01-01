@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { VideoRowsSkeleton } from "@/components/VideoSkeletons";
 import { dur, fmt } from "@/lib/utils";
 import type { Video } from "@/types";
 
@@ -15,17 +16,7 @@ export default function RelatedVideos({ videos, loading = false }: Props) {
 				相关推荐
 			</h3>
 			{loading ? (
-				<div className="space-y-3">
-					{[...Array(4)].map((_, i) => (
-						<div key={`rl-${i}`} className="flex gap-3 animate-pulse">
-							<div className="w-32 h-20 rounded bg-gray-200 dark:bg-[#333] flex-shrink-0" />
-							<div className="flex-1 space-y-2 py-1">
-								<div className="h-3.5 bg-gray-200 dark:bg-[#333] rounded w-3/4" />
-								<div className="h-3 bg-gray-200 dark:bg-[#333] rounded w-1/3" />
-							</div>
-						</div>
-					))}
-				</div>
+				<VideoRowsSkeleton count={4} variant="related" />
 			) : videos.length > 0 ? (
 				<div className="relative">
 					<div className="flex lg:flex-col gap-3 overflow-x-auto lg:overflow-x-visible pb-2 lg:pb-0 scrollbar-none">

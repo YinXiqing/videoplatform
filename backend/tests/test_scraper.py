@@ -3,17 +3,24 @@
 import asyncio
 import socket
 import pytest
-import httpx
 
-from app.routes.video.helpers import _validate_public_http_url
-from app.routes.admin.scraper import _friendly_scrape_error
+from app.routes.video.helpers import (
+    ScraperEgressPolicyError,
+    _require_scraper_egress_proxy,
+    _validate_public_http_url,
+)
+from app.routes.admin.scraper import (
+    ScrapeDownloadTooLarge,
+    _friendly_scrape_error,
+    _track_download_size,
+)
 from config import settings
 
 ADMIN = "testuser_scraper_admin"
 
 
 def test_91pn_adapter_extracts_page_metadata_and_hls(monkeypatch):
-    from app.routes.video.helpers import _extract_91pn
+    from app.routes.video import helpers
 
     html = """
     <meta property="og:title" content="小仙女摇射三部曲 - 九色 91PORNY">
@@ -22,13 +29,11 @@ def test_91pn_adapter_extracts_page_metadata_and_hls(monkeypatch):
     <script>{"url":"https://cdn2.jiuse3.cloud/s/1/hls/316619/index.m3u8"}</script>
     """
 
-    class FakeResponse:
-        text = html
-        def raise_for_status(self):
-            return None
+    async def fake_fetch(_url, **_kwargs):
+        return html.encode(), "text/html", _url
 
-    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: FakeResponse())
-    result = _extract_91pn("https://91pn.com/v/7061cab4a57e41022c48")
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    result = helpers._extract_91pn("https://91pn.com/v/7061cab4a57e41022c48")
     assert result[0] == "小仙女摇射三部曲"
     assert result[1] == "https://int.jiuimg.com/thumb/316619.jpg"
     assert result[2] == 403
@@ -87,6 +92,67 @@ async def test_validate_url_allows_public(monkeypatch):
     assert ok, reason
 
 
+def test_yt_dlp_requires_explicit_egress_proxy_in_production(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
+    with pytest.raises(ScraperEgressPolicyError, match="SCRAPER_EGRESS_PROXY"):
+        _require_scraper_egress_proxy()
+
+    proxy = "http://restricted-egress:3128"
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", proxy)
+    _require_scraper_egress_proxy()
+    assert settings.YT_PROXY == proxy
+
+
+@pytest.mark.asyncio
+async def test_public_fetch_rechecks_redirect_target_and_blocks_private_host(monkeypatch):
+    from app.routes.video import helpers
+
+    resolved_hosts = []
+    requested_urls = []
+
+    async def resolve(hostname):
+        resolved_hosts.append(hostname)
+        if hostname == "public.example":
+            return [("93.184.216.34", socket.AF_INET)]
+        return []
+
+    class RedirectResponse:
+        status = 302
+        headers = {"Location": "https://internal.example/secret"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class FakeSession:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def get(self, url, **_kwargs):
+            requested_urls.append(url)
+            return RedirectResponse()
+
+    monkeypatch.setattr(helpers, "_resolve_public_addresses", resolve)
+    monkeypatch.setattr(helpers.aiohttp, "ClientSession", FakeSession)
+
+    with pytest.raises(ValueError, match="SSRF"):
+        await helpers._fetch_public_bytes(
+            "https://public.example/feed", max_bytes=1024
+        )
+
+    assert resolved_hosts == ["public.example", "internal.example"]
+    assert requested_urls == ["https://public.example/feed"]
+
+
 # ── 单元测试：错误分类 ──
 
 
@@ -113,6 +179,14 @@ def test_friendly_error_fallback_truncates():
     msg = _friendly_scrape_error(Exception("x" * 1000))
     assert msg.startswith("抓取失败")
     assert len(msg) <= 320
+
+
+def test_scrape_download_size_limit_counts_all_formats():
+    downloaded = {}
+    assert _track_download_size(downloaded, "video", 60, 100) == 60
+    assert _track_download_size(downloaded, "video", 80, 100) == 80
+    with pytest.raises(ScrapeDownloadTooLarge):
+        _track_download_size(downloaded, "audio", 21, 100)
 
 
 # ── 端点测试 ──
@@ -169,6 +243,335 @@ async def test_batch_scrape_blocks_private_but_counts_it(client):
     assert data["success"] == 0
     assert data["failed"] == 2
     assert all("SSRF" in d["reason"] for d in data["failed_details"])
+
+
+@pytest.mark.asyncio
+async def test_batch_scrape_deduplicates_repeated_urls(client, monkeypatch):
+    import importlib
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapedVideoInfo
+    from sqlalchemy import delete, select
+
+    token = await _register_login(client, ADMIN)
+    await _make_admin(ADMIN)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = "https://scraper-test.invalid/repeated-video?utm_source=test"
+    canonical_url = "https://scraper-test.invalid/repeated-video"
+    scraper_routes = importlib.import_module("app.routes.admin.scraper")
+
+    async def allow_public(_url):
+        return True, ""
+
+    def extract(_url, *_args):
+        return "Scraped title", None, 30, "https://cdn.example.com/video.mp4", {}, False, None
+
+    monkeypatch.setattr(scraper_routes, "_validate_public_http_url", allow_public)
+    monkeypatch.setattr(scraper_routes, "_ydlp_extract", extract)
+
+    try:
+        response = await client.post(
+            "/api/admin/scrape/batch",
+            json={
+                "urls": [
+                    url,
+                    "https://scraper-test.invalid/repeated-video",
+                ]
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["success"] == 1
+
+        async with AsyncSessionLocal() as db:
+            rows = (
+                await db.execute(
+                    select(ScrapedVideoInfo).where(
+                        ScrapedVideoInfo.canonical_url == canonical_url
+                    )
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(ScrapedVideoInfo).where(ScrapedVideoInfo.source_url == url)
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_single_scrape_uses_canonical_url_for_repeat_detection(client, monkeypatch):
+    import importlib
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapedVideoInfo
+    from sqlalchemy import delete, select
+
+    token = await _register_login(client, ADMIN)
+    await _make_admin(ADMIN)
+    headers = {"Authorization": f"Bearer {token}"}
+    canonical_url = "https://scraper-test.invalid/single-video"
+    first_url = f"{canonical_url}?utm_campaign=launch"
+    scraper_routes = importlib.import_module("app.routes.admin.scraper")
+    extraction_calls = 0
+
+    async def allow_public(_url):
+        return True, ""
+
+    def extract(_url, *_args):
+        nonlocal extraction_calls
+        extraction_calls += 1
+        return "Scraped title", None, 30, "https://cdn.example.com/video.mp4", {}, False, None
+
+    monkeypatch.setattr(scraper_routes, "_validate_public_http_url", allow_public)
+    monkeypatch.setattr(scraper_routes, "_ydlp_extract", extract)
+
+    try:
+        first = await client.post(
+            "/api/admin/scrape", json={"url": first_url}, headers=headers
+        )
+        assert first.status_code == 200, first.text
+
+        duplicate = await client.post(
+            "/api/admin/scrape", json={"url": canonical_url}, headers=headers
+        )
+        assert duplicate.status_code == 409
+        assert extraction_calls == 1
+
+        async with AsyncSessionLocal() as db:
+            record = (
+                await db.execute(
+                    select(ScrapedVideoInfo).where(
+                        ScrapedVideoInfo.source_url == first_url
+                    )
+                )
+            ).scalar_one()
+            assert record.canonical_url == canonical_url
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(ScrapedVideoInfo).where(
+                    ScrapedVideoInfo.canonical_url == canonical_url
+                )
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_import_is_atomic_and_rejects_duplicate_publish(client, monkeypatch):
+    import importlib
+    import shutil
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapedVideoInfo, Video
+    from app.routes.video import helpers
+    from sqlalchemy import delete, select
+
+    token = await _register_login(client, ADMIN)
+    await _make_admin(ADMIN)
+    headers = {"Authorization": f"Bearer {token}"}
+    source_url = "https://scraper-test.invalid/import-once"
+    filename = f"scraper_import_{ADMIN}.mp4"
+    mp4_path = settings.UPLOAD_FOLDER / filename
+    mp4_path.write_bytes(b"fake video")
+
+    async with AsyncSessionLocal() as db:
+        scraped = ScrapedVideoInfo(
+            source_url=source_url,
+            title="Imported video",
+            local_filename=filename,
+            download_status="done",
+        )
+        db.add(scraped)
+        await db.commit()
+        await db.refresh(scraped)
+        scraped_id = scraped.id
+
+    source_hls = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
+    source_hls.mkdir(parents=True)
+    (source_hls / "index.m3u8").write_text("#EXTM3U\n")
+
+    async def probe_media(_path):
+        return 640, 360, 30
+
+    monkeypatch.setattr(helpers, "_probe_media", probe_media)
+    video_id = None
+    try:
+        response = await client.post(
+            f"/api/admin/scraped/{scraped_id}/import", json={}, headers=headers
+        )
+        assert response.status_code == 201, response.text
+        video_id = response.json()["video"]["id"]
+        assert response.json()["video"]["hls_ready"] is True
+
+        published_hls = settings.UPLOAD_FOLDER / "hls" / str(video_id)
+        shutil.move(str(published_hls), str(source_hls))
+        async with AsyncSessionLocal() as db:
+            video = await db.get(Video, video_id)
+            video.hls_ready = False
+            await db.commit()
+
+        duplicate = await client.post(
+            f"/api/admin/scraped/{scraped_id}/import", json={}, headers=headers
+        )
+        assert duplicate.status_code == 200
+        assert duplicate.json()["video"]["id"] == video_id
+        assert duplicate.json()["video"]["hls_ready"] is True
+
+        async with AsyncSessionLocal() as db:
+            persisted = await db.get(ScrapedVideoInfo, scraped_id)
+            assert persisted.status == "published"
+            assert persisted.video_id == video_id
+            videos = (
+                await db.execute(select(Video).where(Video.page_url == source_url))
+            ).scalars().all()
+            assert len(videos) == 1
+        assert not source_hls.exists()
+        assert (settings.UPLOAD_FOLDER / "hls" / str(video_id)).exists()
+    finally:
+        async with AsyncSessionLocal() as db:
+            if video_id is not None:
+                await db.execute(delete(Video).where(Video.id == video_id))
+            await db.execute(
+                delete(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id)
+            )
+            await db.commit()
+        mp4_path.unlink(missing_ok=True)
+        shutil.rmtree(source_hls, ignore_errors=True)
+        if video_id is not None:
+            shutil.rmtree(settings.UPLOAD_FOLDER / "hls" / str(video_id), ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_import_rejects_missing_download_file(client):
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapedVideoInfo
+    from sqlalchemy import delete
+
+    token = await _register_login(client, ADMIN)
+    await _make_admin(ADMIN)
+    headers = {"Authorization": f"Bearer {token}"}
+    source_url = "https://scraper-test.invalid/missing-file"
+
+    async with AsyncSessionLocal() as db:
+        scraped = ScrapedVideoInfo(
+            source_url=source_url,
+            title="Missing video",
+            local_filename="scraper_missing_file.mp4",
+            download_status="done",
+        )
+        db.add(scraped)
+        await db.commit()
+        await db.refresh(scraped)
+        scraped_id = scraped.id
+
+    try:
+        response = await client.post(
+            f"/api/admin/scraped/{scraped_id}/import", json={}, headers=headers
+        )
+        assert response.status_code == 409
+        assert "下载文件不存在" in response.json()["detail"]
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id)
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_batch_delete_cleans_pending_files_and_preserves_published_video(client):
+    import shutil
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapedVideoInfo
+    from sqlalchemy import delete
+
+    token = await _register_login(client, ADMIN)
+    await _make_admin(ADMIN)
+    headers = {"Authorization": f"Bearer {token}"}
+    names = {
+        "pending_video": f"scraper_pending_{ADMIN}.mp4",
+        "pending_cover": f"scraper_pending_{ADMIN}.jpg",
+        "published_video": f"scraper_published_{ADMIN}.mp4",
+        "published_cover": f"scraper_published_{ADMIN}.jpg",
+        "active_video": f"scraper_active_{ADMIN}.mp4",
+    }
+    paths = {key: settings.UPLOAD_FOLDER / name for key, name in names.items()}
+    for path in paths.values():
+        path.write_bytes(b"artifact")
+
+    async with AsyncSessionLocal() as db:
+        records = [
+            ScrapedVideoInfo(
+                source_url=f"https://scraper-test.invalid/{ADMIN}/pending",
+                local_filename=names["pending_video"],
+                cover_url=names["pending_cover"],
+                download_status="done",
+            ),
+            ScrapedVideoInfo(
+                source_url=f"https://scraper-test.invalid/{ADMIN}/published",
+                local_filename=names["published_video"],
+                cover_url=names["published_cover"],
+                download_status="done",
+                status="published",
+            ),
+            ScrapedVideoInfo(
+                source_url=f"https://scraper-test.invalid/{ADMIN}/active",
+                local_filename=names["active_video"],
+                download_status="downloading",
+            ),
+        ]
+        db.add_all(records)
+        await db.commit()
+        for record in records:
+            await db.refresh(record)
+        pending_id, published_id, active_id = (record.id for record in records)
+
+    hls_dirs = [
+        settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
+        for scraped_id in (pending_id, published_id, active_id)
+    ]
+    for directory in hls_dirs:
+        directory.mkdir(parents=True)
+        (directory / "index.m3u8").write_text("#EXTM3U\n")
+
+    try:
+        blocked = await client.post(
+            "/api/admin/scraped/batch-delete",
+            json={"video_ids": [pending_id, published_id, active_id]},
+            headers=headers,
+        )
+        assert blocked.status_code == 409
+        assert all(path.exists() for path in paths.values())
+
+        response = await client.post(
+            "/api/admin/scraped/batch-delete",
+            json={"video_ids": [pending_id, published_id]},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["success_count"] == 2
+        assert not paths["pending_video"].exists()
+        assert not paths["pending_cover"].exists()
+        assert paths["published_video"].exists()
+        assert paths["published_cover"].exists()
+        assert not hls_dirs[0].exists()
+        assert not hls_dirs[1].exists()
+
+        single_blocked = await client.delete(
+            f"/api/admin/scraped/{active_id}", headers=headers
+        )
+        assert single_blocked.status_code == 409
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(ScrapedVideoInfo).where(
+                    ScrapedVideoInfo.id.in_([pending_id, published_id, active_id])
+                )
+            )
+            await db.commit()
+        for path in paths.values():
+            path.unlink(missing_ok=True)
+        for directory in hls_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.mark.asyncio

@@ -9,15 +9,24 @@ async function getInitialVideos(sort: string) {
 				? "/api/video/hot?page=1&per_page=12&window=24h"
 				: `/api/video/list?page=1&per_page=12&sort=${sort === "popular" ? "popular" : "newest"}`,
 		);
-		if (!res.ok) return { videos: [], tags: [], hasMore: false };
+		if (!res.ok) {
+			console.error(`Failed to load home videos: HTTP ${res.status}`);
+			return { videos: [], tags: [], hasMore: false, loadError: true };
+		}
 		const data = await res.json();
 		const tagSet = new Set<string>();
 		data.videos.forEach((v: Video) =>
 			(v.tags || []).forEach((t: string) => t.trim() && tagSet.add(t.trim())),
 		);
-		return { videos: data.videos, tags: [...tagSet], hasMore: data.pages > 1 };
-	} catch {
-		return { videos: [], tags: [], hasMore: false };
+		return {
+			videos: data.videos,
+			tags: [...tagSet],
+			hasMore: data.pages > 1,
+			loadError: false,
+		};
+	} catch (error) {
+		console.error("Failed to load home videos:", error);
+		return { videos: [], tags: [], hasMore: false, loadError: true };
 	}
 }
 
@@ -29,7 +38,9 @@ export default async function Home({
 	searchParams: Promise<{ sort?: string }>;
 }) {
 	const { sort } = await searchParams;
-	const { videos, tags, hasMore } = await getInitialVideos(sort || "newest");
+	const { videos, tags, hasMore, loadError } = await getInitialVideos(
+		sort || "newest",
+	);
 
 	return (
 		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f]">
@@ -38,6 +49,7 @@ export default async function Home({
 					initialVideos={videos}
 					initialTags={tags}
 					initialHasMore={hasMore}
+					initialLoadError={loadError}
 				/>
 			</section>
 		</div>

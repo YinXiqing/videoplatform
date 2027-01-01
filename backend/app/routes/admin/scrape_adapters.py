@@ -4,9 +4,7 @@ import asyncio
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import aiohttp
-
-from app.routes.video.helpers import _get_session, _ydlp_discover
+from app.routes.video.helpers import _fetch_public_bytes, _ydlp_discover
 
 
 def canonicalize_url(url: str) -> str:
@@ -17,10 +15,9 @@ def canonicalize_url(url: str) -> str:
 
 
 async def discover_rss(url: str, limit: int = 50) -> list[dict]:
-    async with _get_session().get(url, ssl=False, max_redirects=5,
-                                  timeout=aiohttp.ClientTimeout(total=30)) as response:
-        response.raise_for_status()
-        body = await response.content.read(5 * 1024 * 1024)
+    body, _, _ = await _fetch_public_bytes(
+        url, max_bytes=5 * 1024 * 1024, max_redirects=5, timeout_seconds=30
+    )
     root = ET.fromstring(body)
     entries = []
     for item in root.findall(".//item")[:limit]:
@@ -35,10 +32,9 @@ async def discover_rss(url: str, limit: int = 50) -> list[dict]:
 
 
 async def discover_sitemap(url: str, limit: int = 50) -> list[dict]:
-    async with _get_session().get(url, ssl=False, max_redirects=5,
-                                  timeout=aiohttp.ClientTimeout(total=30)) as response:
-        response.raise_for_status()
-        body = await response.content.read(5 * 1024 * 1024)
+    body, _, _ = await _fetch_public_bytes(
+        url, max_bytes=5 * 1024 * 1024, max_redirects=5, timeout_seconds=30
+    )
     root = ET.fromstring(body)
     entries = []
     for loc in root.iter():

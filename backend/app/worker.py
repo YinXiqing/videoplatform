@@ -8,43 +8,26 @@ from arq.connections import RedisSettings
 from app.logger import setup_logging
 from app.tasks import transcode_hls as _transcode_hls
 from app.tasks import download_scraped_video as _download_scraped_video
-from app.tasks import sync_due_scrape_sources
-from app.counters import flush_view_counts
+from app.tasks import (
+    SCRAPE_JOB_TIMEOUT_SECONDS,
+    recover_stale_background_jobs as _recover_stale_background_jobs,
+    sync_due_scrape_sources as _sync_due_scrape_sources,
+)
+from app.counters import flush_view_counts as _flush_view_counts
 from config import settings
 
 setup_logging()
 
 
 async def startup(ctx):
-    # worker 重启后队列中未完成的任务丢失：把卡在 downloading 的抓取记录重置为 failed，
-    # 避免前端永远显示"下载中"（用户可在管理后台手动重试）
-    from sqlalchemy import update
-    from app.database import AsyncSessionLocal
-    from app.models import ScrapedVideoInfo, ScrapeAttempt, Video
-    from datetime import datetime, timezone
     try:
-        async with AsyncSessionLocal() as db:
-            await db.execute(
-                update(ScrapedVideoInfo)
-                .where(ScrapedVideoInfo.download_status == "downloading")
-                .values(download_status="failed", download_progress=0,
-                        pipeline_state="failed", error_code="worker_interrupted",
-                        error_message="Worker restarted before task completed"))
-            await db.execute(
-                update(ScrapeAttempt)
-                .where(ScrapeAttempt.status == "running")
-                .values(status="failed", error_code="worker_interrupted",
-                        error_message="Worker restarted before task completed",
-                        finished_at=datetime.now(timezone.utc).replace(tzinfo=None)))
-            await db.execute(
-                update(Video)
-                .where(Video.transcode_status == "processing")
-                .values(transcode_status="failed", transcode_progress=0,
-                        transcode_error="转码任务被中断，请重试。"))
-            await db.commit()
+        recovered = await _recover_stale_background_jobs()
+        if recovered:
+            from app.logger import logger
+            logger.warning("worker_recovered_stale_jobs", count=recovered)
     except Exception as e:  # 数据库暂不可用时 worker 照常启动，不阻塞
         from app.logger import logger
-        logger.warning("worker_startup_reset_failed", error=str(e))
+        logger.warning("worker_stale_job_recovery_failed", error=str(e))
 
 
 async def shutdown(ctx):
@@ -62,17 +45,30 @@ async def download_scraped_video(ctx, scraped_id: int, source_url: str):
     await _download_scraped_video(scraped_id, source_url)
 
 
+async def flush_view_counts(ctx):
+    return await _flush_view_counts()
+
+
+async def recover_stale_background_jobs(ctx):
+    return await _recover_stale_background_jobs()
+
+
+async def sync_due_scrape_sources(ctx):
+    return await _sync_due_scrape_sources()
+
+
 class WorkerSettings:
     functions = [transcode_hls, download_scraped_video]
     # 播放计数从 Redis 刷回 PG（每 5 分钟），热榜小时桶留在 Redis
     cron_jobs = [
         cron(flush_view_counts, minute=set(range(0, 60, 5))),
+        cron(recover_stale_background_jobs, minute=set(range(0, 60, 5))),
         cron(sync_due_scrape_sources, minute=set(range(0, 60, 15))),
     ]
     redis_settings = RedisSettings.from_dsn(settings.REDIS_URL)
     # 转码/下载是重任务（ffmpeg/yt-dlp），控制并发避免打满 CPU
     max_jobs = 2
-    job_timeout = 7200  # 下载大文件可能需要较长时间
+    job_timeout = SCRAPE_JOB_TIMEOUT_SECONDS
     keep_result = 3600
     on_startup = startup
     on_shutdown = shutdown

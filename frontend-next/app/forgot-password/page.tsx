@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
+import AuthCard from "@/components/AuthCard";
 import api from "@/lib/api";
 
 export default function ForgotPassword() {
@@ -25,32 +26,27 @@ export default function ForgotPassword() {
 	};
 
 	return (
-		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center py-12 px-4">
-			<div className="max-w-sm w-full">
-				<div className="text-center mb-8">
-					<div className="w-12 h-12 bg-primary-600 rounded-xl flex items-center justify-center mx-auto mb-4">
-						<svg
-							className="w-6 h-6 text-white"
-							fill="none"
-							stroke="currentColor"
-							viewBox="0 0 24 24"
-						>
-							<path
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								strokeWidth={2}
-								d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
-							/>
-						</svg>
-					</div>
-					<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
-						忘记密码
-					</h1>
-					<p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
-						输入注册邮箱，我们将发送重置链接
-					</p>
-				</div>
-
+		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center px-4 py-8 sm:py-12">
+			<AuthCard
+				title="忘记密码"
+				icon={
+					<svg
+						className="w-6 h-6 text-white"
+						fill="none"
+						stroke="currentColor"
+						viewBox="0 0 24 24"
+						aria-hidden="true"
+					>
+						<path
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							strokeWidth={2}
+							d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
+						/>
+					</svg>
+				}
+				description="输入注册邮箱，我们将发送重置链接"
+			>
 				{sent ? (
 					<div
 						className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"
@@ -130,7 +126,7 @@ export default function ForgotPassword() {
 						</p>
 					</form>
 				)}
-			</div>
+			</AuthCard>
 		</div>
 	);
 }

@@ -13,6 +13,22 @@ from app.routes.video.helpers import paginate
 router = APIRouter(tags=["video"])
 
 
+class BatchHistoryDelete(BaseModel):
+    video_ids: list[PositiveInt] = Field(min_length=1, max_length=100)
+
+
+@router.post("/history/batch-delete")
+async def remove_history_entries(data: BatchHistoryDelete,
+                                 db: AsyncSession = Depends(get_db),
+                                 user: User = Depends(get_current_user)):
+    result = await db.execute(sa_delete(WatchHistory).where(
+        WatchHistory.user_id == user.id,
+        WatchHistory.video_id.in_(set(data.video_ids)),
+    ))
+    await db.commit()
+    return {"deleted_count": result.rowcount or 0}
+
+
 @router.post("/history/{video_id}", status_code=200)
 async def record_history(video_id: int, db: AsyncSession = Depends(get_db),
                          user: User = Depends(get_current_user)):
@@ -129,22 +145,6 @@ async def remove_history_entry(video_id: int, db: AsyncSession = Depends(get_db)
     ))
     await db.commit()
     return {"ok": True}
-
-
-class BatchHistoryDelete(BaseModel):
-    video_ids: list[PositiveInt] = Field(min_length=1, max_length=100)
-
-
-@router.post("/history/batch-delete")
-async def remove_history_entries(data: BatchHistoryDelete,
-                                 db: AsyncSession = Depends(get_db),
-                                 user: User = Depends(get_current_user)):
-    result = await db.execute(sa_delete(WatchHistory).where(
-        WatchHistory.user_id == user.id,
-        WatchHistory.video_id.in_(set(data.video_ids)),
-    ))
-    await db.commit()
-    return {"deleted_count": result.rowcount or 0}
 
 
 @router.post("/favorite/{video_id}")

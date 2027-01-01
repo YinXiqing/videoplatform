@@ -54,7 +54,14 @@ export default function ThemeToggle() {
 		<button
 			type="button"
 			onClick={cycle}
-			className="p-2 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors"
+			aria-label={
+				theme === "system"
+					? "跟随系统"
+					: theme === "dark"
+						? "深色模式"
+						: "浅色模式"
+			}
+			className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white"
 			title={
 				theme === "system" ? "跟随系统" : theme === "dark" ? "深色" : "浅色"
 			}

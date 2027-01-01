@@ -3,7 +3,7 @@
 import shutil
 import socket
 import re, asyncio, json, time, hashlib
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, unquote
 from app.logger import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
@@ -11,6 +11,10 @@ from app.models import Video
 from config import settings
 import aiohttp, aiofiles
 import cachetools
+from app.storage import (
+    release_storage_reservation,
+    reserve_storage,
+)
 
 # 共享的 aiohttp session，复用连接池
 _shared_session: aiohttp.ClientSession | None = None
@@ -168,21 +172,39 @@ async def _probe_media(path) -> tuple[int, int, int]:
 
 
 async def _extract_cover(video_path, cover_filename) -> bool:
-    try:
-        import subprocess
-        loop = asyncio.get_running_loop()
+    """从视频抽取第一帧生成封面。返回 True 仅当目标文件确实存在且非空。
 
-        def _run():
-            r = subprocess.run(
-                [get_ffmpeg_exe(), "-y", "-i", str(video_path), "-ss", "00:00:01",
-                 "-vframes", "1", "-q:v", "2", str(settings.UPLOAD_FOLDER / cover_filename)],
-                capture_output=True, timeout=15,
-            )
-            return r.returncode == 0
+    注意：部分容器（如已被 -c copy 截断/时长或起始时间戳异常的 mp4）会让 ffmpeg
+    以 returncode == 0 结束但不写出任何文件；必须校验文件存在，不能只看退出码。
+    """
+    import subprocess
+    loop = asyncio.get_running_loop()
 
-        return await loop.run_in_executor(None, _run)
-    except Exception:
+    def _run():
+        out = settings.UPLOAD_FOLDER / cover_filename
+        # 依次尝试“跳过 1 秒”“从 0 取第一帧”，最后回退为无 -ss 的第一帧：
+        # 只有存在可解码帧时才会真正生成输出文件。
+        seeks = ["-ss", "00:00:01", "-i", str(video_path),
+                 "-frames:v", "1", "-q:v", "2", str(out)]
+        fallbacks = [
+            ["-i", str(video_path), "-ss", "00:00:01", "-frames:v", "1",
+             "-q:v", "2", str(out)],
+            ["-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(out)],
+        ]
+        for cmd in [seeks, *fallbacks]:
+            try:
+                r = subprocess.run(
+                    [get_ffmpeg_exe(), "-y", *cmd],
+                    capture_output=True, timeout=30,
+                )
+            except Exception:
+                return False
+            if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                return True
+        out.unlink(missing_ok=True)
         return False
+
+    return await loop.run_in_executor(None, _run)
 
 
 
@@ -220,6 +242,7 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
     resolution 形如 "1920x1080"，无法获取时为 None。
     """
     import yt_dlp
+    _require_scraper_egress_proxy()
     ydl_opts = {
         "quiet": True, "no_warnings": True, "skip_download": True,
         "noplaylist": True, "socket_timeout": 20,
@@ -264,24 +287,50 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
 def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]:
     """91pn.com 页面适配器：页面内嵌公开 HLS 地址。"""
     import html
-    import httpx
 
     parsed = urlparse(url)
-    if parsed.hostname != "91pn.com" and not (parsed.hostname or "").endswith(".91pn.com"):
-        raise ValueError("不是 91pn.com 页面")
+    hostname = (parsed.hostname or "").lower()
+    if "91porn" in hostname:
+        page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
+            url,
+            max_bytes=5 * 1024 * 1024,
+            max_redirects=5,
+            timeout_seconds=30,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html", "Referer": url},
+        ))
+        page = page_bytes.decode("utf-8", errors="replace")
+        m = re.search(r'strencode2\("([^"]+)"\)', page)
+        if not m:
+            raise ValueError("页面未包含可识别的视频地址")
+        decoded = unquote(m.group(1))
+        vm = re.search(r"src=['\"]([^'\"]+)['\"]", decoded)
+        if not vm:
+            raise ValueError("页面未包含可识别的视频地址")
+        video_url = vm.group(1)
+        title_m = re.search(r"<h4[^>]*class=\"login_register_header\"[^>]*>\s*(.*?)\s*</h4>", page, re.S)
+        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else "Untitled"
+        cover_m = re.search(r'poster="([^"]+)"', page)
+        cover_url = cover_m.group(1) if cover_m else ""
+        dur_m = re.search(r"var\s+videoDuration\s*=\s*(\d+)", page)
+        duration = int(dur_m.group(1)) if dur_m else 0
+        headers = _sanitize_http_headers({"Referer": url, "User-Agent": "Mozilla/5.0"})
+        return title, cover_url, duration, video_url, headers, False, None
 
-    response = httpx.get(
+    if "91pn" not in hostname:
+        raise ValueError("不是 91pn 页面")
+
+    page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
         url,
+        max_bytes=5 * 1024 * 1024,
+        max_redirects=5,
+        timeout_seconds=30,
         headers={
             "User-Agent": "Mozilla/5.0",
             "Accept": "text/html,application/xhtml+xml",
             "Referer": f"{parsed.scheme}://{parsed.netloc}/",
         },
-        timeout=30,
-        follow_redirects=True,
-    )
-    response.raise_for_status()
-    page = html.unescape(response.text).replace("\\/", "/").replace("\\\\", "")
+    ))
+    page = html.unescape(page_bytes.decode("utf-8", errors="replace")).replace("\\/", "/").replace("\\\\", "")
 
     def meta_content(property_name: str) -> str:
         match = re.search(
@@ -320,15 +369,30 @@ def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
     return title, cover_url, duration, video_url, headers, True, None
 
 
+class ScraperEgressPolicyError(RuntimeError):
+    pass
+
+
+def _require_scraper_egress_proxy() -> None:
+    if (
+        settings.ENVIRONMENT.lower() == "production"
+        and not settings.SCRAPER_EGRESS_PROXY.strip()
+    ):
+        raise ScraperEgressPolicyError(
+            "生产环境抓取必须配置 SCRAPER_EGRESS_PROXY；代理需阻断内网和保留地址"
+        )
+
+
 def _is_91pn_url(url: str) -> bool:
     hostname = (urlparse(url).hostname or "").lower()
-    return hostname == "91pn.com" or hostname.endswith(".91pn.com")
+    return "91pn" in hostname or "91porn" in hostname
 
 
 def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
     """通用发现列表页面中的视频，不依赖特定网站规则。"""
     import yt_dlp
 
+    _require_scraper_egress_proxy()
     limit = max(1, min(limit, 50))
     ydl_opts = {
         "quiet": True,
@@ -404,24 +468,29 @@ def _is_private_ip(hostname: str) -> bool:
 
 
 async def _resolve_public_only(hostname: str) -> bool:
-    """DNS 解析后逐一校验 IP，全部为公网地址才放行（防 DNS 重绑定指向内网）"""
+    return bool(await _resolve_public_addresses(hostname))
+
+
+async def _resolve_public_addresses(hostname: str) -> list[tuple[str, int]]:
+    """Resolve a hostname once and retain only globally routable addresses."""
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(
             hostname, None, type=socket.SOCK_STREAM)
     except Exception:
-        return False
-    ips = {info[4][0] for info in infos}
-    if not ips:
-        return False
-    for ip in ips:
+        return []
+    addresses = set()
+    for family, _, _, _, sockaddr in infos:
         try:
-            addr = ipaddress.ip_address(ip.split("%", 1)[0])
+            addr = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
         except ValueError:
-            return False
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_unspecified or addr.is_multicast):
-            return False
-    return True
+            return []
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+            family = socket.AF_INET
+        if not addr.is_global:
+            return []
+        addresses.add((str(addr), family))
+    return list(addresses)
 
 
 async def _validate_public_http_url(url: str) -> tuple[bool, str]:
@@ -437,9 +506,97 @@ async def _validate_public_http_url(url: str) -> tuple[bool, str]:
         return False, f"不支持的协议: {parsed.scheme or '(空)'}，仅允许 http/https"
     if not parsed.hostname:
         return False, "URL 缺少主机名"
-    if not await _resolve_public_only(parsed.hostname):
+    if parsed.username is not None or parsed.password is not None:
+        return False, "URL 不允许包含用户名或密码"
+    if not await _resolve_public_addresses(parsed.hostname):
         return False, "目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）"
     return True, ""
+
+
+class _PinnedResolver(aiohttp.abc.AbstractResolver):
+    def __init__(self, hostname: str, addresses: list[tuple[str, int]]):
+        self.hostname = hostname.encode("idna").decode("ascii").lower().rstrip(".")
+        self.addresses = addresses
+
+    async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
+        if host.encode("idna").decode("ascii").lower().rstrip(".") != self.hostname:
+            raise OSError("Unexpected hostname during public URL request")
+        return [
+            {
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": address_family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+            for address, address_family in self.addresses
+        ]
+
+    async def close(self):
+        return None
+
+
+async def _fetch_public_bytes(
+    url: str,
+    *,
+    max_bytes: int,
+    max_redirects: int = 5,
+    timeout_seconds: int = 30,
+    headers: dict[str, str] | None = None,
+) -> tuple[bytes, str, str]:
+    """Fetch a bounded response while validating and pinning every redirect hop."""
+    current_url = url
+    for redirect_count in range(max_redirects + 1):
+        try:
+            parsed = urlparse(current_url)
+        except ValueError as exc:
+            raise ValueError("URL 格式无效") from exc
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("仅允许带主机名的 HTTP/HTTPS URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("URL 不允许包含用户名或密码")
+        addresses = await _resolve_public_addresses(parsed.hostname)
+        if not addresses:
+            raise ValueError("目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）")
+
+        resolver = _PinnedResolver(parsed.hostname, addresses)
+        connector = aiohttp.TCPConnector(
+            resolver=resolver,
+            use_dns_cache=False,
+            ssl=True,
+        )
+        async with aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            },
+        ) as session:
+            async with session.get(
+                current_url,
+                allow_redirects=False,
+                headers=headers,
+            ) as response:
+                if 300 <= response.status < 400:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ValueError("重定向响应缺少目标地址")
+                    if redirect_count == max_redirects:
+                        raise ValueError("重定向次数超出限制")
+                    next_url = urljoin(current_url, location)
+                    if parsed.scheme == "https" and urlparse(next_url).scheme != "https":
+                        raise ValueError("不允许 HTTPS 请求降级到 HTTP")
+                    current_url = next_url
+                    continue
+
+                response.raise_for_status()
+                body = await response.content.read(max_bytes + 1)
+                if len(body) > max_bytes:
+                    raise ValueError("响应内容超过大小限制")
+                return body, response.headers.get("Content-Type", ""), current_url
+
+    raise ValueError("重定向次数超出限制")
 
 
 # ── /proxy 域名白名单 ──
@@ -487,7 +644,7 @@ def _is_allowed_proxy_host(host: str) -> bool:
 # 未登录用户播放量去重：{(ip, video_id): timestamp}，1 小时 TTL，自动淘汰
 _ip_view_cache = cachetools.TTLCache(maxsize=10000, ttl=3600)
 
-# 上传防重复：{(user_id, content_hash): timestamp}，5 分钟 TTL，自动淘汰
+# 上传防重复：{(user_id, content_hash): marker}，5 分钟 TTL，自动淘汰
 _upload_cache = cachetools.TTLCache(maxsize=5000, ttl=300)
 
 # 远程封面图本地缓存：{url_hash: 本地文件名}，24h 过期
@@ -501,7 +658,11 @@ async def _cache_remote_cover(cover_url: str, referer: str) -> str:
         cached = _cover_disk_cache[cache_key]
         if (settings.UPLOAD_FOLDER / cached).exists():
             return cached
+    reservation_token = None
     try:
+        reservation_token = await asyncio.to_thread(
+            reserve_storage, settings.MAX_COVER_SIZE
+        )
         ext = cache_key.rsplit(".", 1)[-1].lower()
         if ext not in ("jpg", "jpeg", "png", "webp"):
             ext = "jpg"
@@ -515,10 +676,26 @@ async def _cache_remote_cover(cover_url: str, referer: str) -> str:
                 ssl=False, timeout=aiohttp.ClientTimeout(total=10)) as r:
             if r.status >= 400:
                 return cover_url
-            content = await r.read()
+            content = await r.content.read(settings.MAX_COVER_SIZE + 1)
+        if len(content) > settings.MAX_COVER_SIZE:
+            logger.warning("remote_cover_too_large", url=cover_url)
+            return cover_url
         async with aiofiles.open(fpath, "wb") as f:
             await f.write(content)
         _cover_disk_cache[cache_key] = fname
         return fname
-    except Exception:
+    except Exception as e:
+        logger.warning("remote_cover_cache_failed", url=cover_url, error=str(e))
         return cover_url
+    finally:
+        if reservation_token:
+            try:
+                await asyncio.to_thread(
+                    release_storage_reservation, reservation_token
+                )
+            except Exception as e:
+                logger.warning(
+                    "remote_cover_reservation_release_failed",
+                    reservation=reservation_token,
+                    error=str(e),
+                )

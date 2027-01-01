@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
+import AuthCard from "@/components/AuthCard";
 import { useAuth } from "@/contexts/AuthContext";
 
 function LoginInner() {
@@ -38,22 +39,21 @@ function LoginInner() {
 	};
 
 	return (
-		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center py-12 px-4">
-			<div className="max-w-sm w-full">
-				<div className="text-center mb-8">
-					<div className="w-12 h-12 bg-primary-600 rounded-xl flex items-center justify-center mx-auto mb-4">
-						<svg
-							className="w-6 h-6 text-white"
-							fill="currentColor"
-							viewBox="0 0 20 20"
-						>
-							<path d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" />
-						</svg>
-					</div>
-					<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
-						欢迎回来
-					</h1>
-					<p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
+		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] flex items-center justify-center px-4 py-8 sm:py-12">
+			<AuthCard
+				title="欢迎回来"
+				icon={
+					<svg
+						className="w-6 h-6 text-white"
+						fill="currentColor"
+						viewBox="0 0 20 20"
+						aria-hidden="true"
+					>
+						<path d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" />
+					</svg>
+				}
+				description={
+					<>
 						还没有账号？
 						<Link
 							href="/register"
@@ -61,9 +61,10 @@ function LoginInner() {
 						>
 							立即注册
 						</Link>
-					</p>
-				</div>
-				<form onSubmit={handleSubmit} className="space-y-5" aria-busy={loading}>
+					</>
+				}
+			>
+				<form onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
 					{error && (
 						<div
 							id="login-error"
@@ -143,7 +144,7 @@ function LoginInner() {
 						</Link>
 					</p>
 				</form>
-			</div>
+			</AuthCard>
 		</div>
 	);
 }

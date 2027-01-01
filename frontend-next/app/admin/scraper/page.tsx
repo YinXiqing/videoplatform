@@ -32,6 +32,25 @@ type ScrapeAttempt = {
 	finished_at: string | null;
 };
 
+type ScrapeSource = {
+	id: number;
+	name: string;
+	url: string;
+	adapter: "ytdlp" | "rss" | "sitemap";
+	enabled: boolean;
+	interval_minutes: number;
+	last_synced_at: string | null;
+	last_error: string | null;
+};
+
+type ScrapeSourceForm = {
+	name: string;
+	url: string;
+	adapter: ScrapeSource["adapter"];
+	enabled: boolean;
+	interval_minutes: number;
+};
+
 type ScraperTab = "all" | "downloading" | "failed" | "published";
 
 const tabs: { key: ScraperTab; label: string }[] = [
@@ -88,6 +107,18 @@ export default function AdminScraper() {
 	const [selectedDiscover, setSelectedDiscover] = useState<Set<string>>(
 		new Set(),
 	);
+	const [sources, setSources] = useState<ScrapeSource[]>([]);
+	const [sourcesLoading, setSourcesLoading] = useState(true);
+	const [sourceSaving, setSourceSaving] = useState(false);
+	const [sourceActionId, setSourceActionId] = useState<number | null>(null);
+	const [editingSourceId, setEditingSourceId] = useState<number | null>(null);
+	const [sourceForm, setSourceForm] = useState<ScrapeSourceForm>({
+		name: "",
+		url: "",
+		adapter: "ytdlp",
+		enabled: true,
+		interval_minutes: 60,
+	});
 	const [scraping, setScraping] = useState(false);
 	const [videos, setVideos] = useState<ScrapedVideo[]>([]);
 	const [toast, setToast] = useState<{
@@ -131,6 +162,107 @@ export default function AdminScraper() {
 			setToast({ msg, type }),
 		[],
 	);
+
+	const fetchSources = useCallback(async () => {
+		setSourcesLoading(true);
+		try {
+			const res = await api.get("/admin/scrape/sources");
+			setSources(res.data.sources || []);
+		} catch (e: any) {
+			showToast(e.response?.data?.detail || "加载抓取来源失败", "error");
+		} finally {
+			setSourcesLoading(false);
+		}
+	}, [showToast]);
+
+	useEffect(() => {
+		fetchSources();
+	}, [fetchSources]);
+
+	const resetSourceForm = () => {
+		setEditingSourceId(null);
+		setSourceForm({
+			name: "",
+			url: "",
+			adapter: "ytdlp",
+			enabled: true,
+			interval_minutes: 60,
+		});
+	};
+
+	const handleSaveSource = async (e: React.FormEvent) => {
+		e.preventDefault();
+		setSourceSaving(true);
+		try {
+			const payload = {
+				...sourceForm,
+				name: sourceForm.name.trim(),
+				url: sourceForm.url.trim(),
+			};
+			if (editingSourceId === null) {
+				await api.post("/admin/scrape/sources", payload);
+				showToast("来源已添加");
+			} else {
+				await api.put(`/admin/scrape/sources/${editingSourceId}`, payload);
+				showToast("来源已更新");
+			}
+			resetSourceForm();
+			await fetchSources();
+		} catch (e: any) {
+			showToast(e.response?.data?.detail || "保存来源失败", "error");
+		} finally {
+			setSourceSaving(false);
+		}
+	};
+
+	const handleSyncSource = async (source: ScrapeSource) => {
+		setSourceActionId(source.id);
+		try {
+			const res = await api.post(`/admin/scrape/sources/${source.id}/sync`);
+			showToast(`同步完成：新增 ${res.data.created} 条`);
+			await Promise.all([fetchSources(), fetchList()]);
+		} catch (e: any) {
+			showToast(e.response?.data?.detail || "同步来源失败", "error");
+			await fetchSources();
+		} finally {
+			setSourceActionId(null);
+		}
+	};
+
+	const handleToggleSource = async (source: ScrapeSource) => {
+		setSourceActionId(source.id);
+		try {
+			await api.put(`/admin/scrape/sources/${source.id}`, {
+				...source,
+				enabled: !source.enabled,
+			});
+			showToast(source.enabled ? "来源已暂停" : "来源已启用");
+			await fetchSources();
+		} catch (e: any) {
+			showToast(e.response?.data?.detail || "更新来源状态失败", "error");
+		} finally {
+			setSourceActionId(null);
+		}
+	};
+
+	const handleDeleteSource = (source: ScrapeSource) => {
+		setConfirm({
+			isOpen: true,
+			type: "danger",
+			title: "删除订阅来源",
+			message: `确定删除“${source.name}”？已发现的视频记录会保留。`,
+			onConfirm: async () => {
+				try {
+					await api.delete(`/admin/scrape/sources/${source.id}`);
+					showToast("来源已删除");
+					await fetchSources();
+				} catch (e: any) {
+					showToast(e.response?.data?.detail || "删除来源失败", "error");
+				}
+				setConfirm({ isOpen: false });
+			},
+		});
+	};
 
 	const toggleSelect = (id: number) =>
 		setSelected((prev) => {
@@ -222,8 +354,8 @@ export default function AdminScraper() {
 					showToast("已删除");
 					fetchList();
 					setSelected(new Set());
-				} catch {
-					showToast("删除失败", "error");
+				} catch (e: any) {
+					showToast(e.response?.data?.detail || "删除失败", "error");
 				}
 				setConfirm({ isOpen: false });
 			},
@@ -463,8 +595,8 @@ export default function AdminScraper() {
 					await api.delete(`/admin/scraped/${id}`);
 					showToast("已删除");
 					fetchList();
-				} catch {
-					showToast("删除失败", "error");
+				} catch (e: any) {
+					showToast(e.response?.data?.detail || "删除失败", "error");
 				}
 				setConfirm({ isOpen: false });
 			},
@@ -543,6 +675,209 @@ export default function AdminScraper() {
 				<p className="text-sm text-gray-500 dark:text-gray-400 mb-6">
 					抓取 → 下载到本地 → 发布到首页
 				</p>
+
+				<section className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm p-5 mb-6">
+					<div className="flex items-center justify-between mb-4">
+						<div>
+							<h2 className="font-semibold text-gray-900 dark:text-gray-100">
+								订阅来源
+							</h2>
+							<p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+								启用后由 Worker 按间隔自动发现新视频，不会自动下载或发布。
+							</p>
+						</div>
+						<button
+							type="button"
+							onClick={fetchSources}
+							disabled={sourcesLoading}
+							className="text-sm text-primary-600 hover:underline disabled:opacity-50"
+						>
+							刷新
+						</button>
+					</div>
+					<div className="grid gap-5 lg:grid-cols-[minmax(240px,0.8fr)_minmax(0,1.2fr)]">
+						<form onSubmit={handleSaveSource} className="space-y-3">
+							<h3 className="text-sm font-medium text-gray-700 dark:text-gray-300">
+								{editingSourceId === null ? "添加来源" : "编辑来源"}
+							</h3>
+							<input
+								required
+								maxLength={100}
+								value={sourceForm.name}
+								onChange={(e) =>
+									setSourceForm((form) => ({ ...form, name: e.target.value }))
+								}
+								placeholder="来源名称"
+								className="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm dark:bg-[#2a2a2a] dark:text-gray-100"
+							/>
+							<input
+								required
+								type="url"
+								value={sourceForm.url}
+								onChange={(e) =>
+									setSourceForm((form) => ({ ...form, url: e.target.value }))
+								}
+								placeholder="https://example.com/feed"
+								className="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm dark:bg-[#2a2a2a] dark:text-gray-100"
+							/>
+							<div className="grid grid-cols-2 gap-3">
+								<select
+									value={sourceForm.adapter}
+									onChange={(e) => {
+										const adapter = e.target.value;
+										if (
+											adapter === "ytdlp" ||
+											adapter === "rss" ||
+											adapter === "sitemap"
+										) {
+											setSourceForm((form) => ({ ...form, adapter }));
+										}
+									}}
+									className="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm dark:bg-[#2a2a2a] dark:text-gray-100"
+								>
+									<option value="ytdlp">yt-dlp 列表</option>
+									<option value="rss">RSS</option>
+									<option value="sitemap">Sitemap</option>
+								</select>
+								<input
+									required
+									type="number"
+									min={5}
+									max={10080}
+									value={sourceForm.interval_minutes}
+									onChange={(e) =>
+										setSourceForm((form) => ({
+											...form,
+											interval_minutes: Number(e.target.value),
+										}))
+									}
+									aria-label="同步间隔（分钟）"
+									className="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 text-sm dark:bg-[#2a2a2a] dark:text-gray-100"
+								/>
+							</div>
+							<label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+								<input
+									type="checkbox"
+									checked={sourceForm.enabled}
+									onChange={(e) =>
+										setSourceForm((form) => ({
+											...form,
+											enabled: e.target.checked,
+										}))
+									}
+								/>
+								启用自动同步
+							</label>
+							<div className="flex gap-2">
+								<button
+									type="submit"
+									disabled={sourceSaving}
+									className="px-4 py-2 bg-primary-600 text-white text-sm rounded-lg disabled:opacity-50"
+								>
+									{sourceSaving
+										? "保存中..."
+										: editingSourceId === null
+											? "添加来源"
+											: "保存修改"}
+								</button>
+								{editingSourceId !== null && (
+									<button
+										type="button"
+										onClick={resetSourceForm}
+										className="px-4 py-2 border border-gray-300 dark:border-gray-600 text-sm rounded-lg"
+									>
+										取消
+									</button>
+								)}
+							</div>
+						</form>
+						<div className="space-y-3">
+							{sourcesLoading ? (
+								<p className="text-sm text-gray-400">正在加载来源...</p>
+							) : sources.length === 0 ? (
+								<p className="text-sm text-gray-400">暂无订阅来源</p>
+							) : (
+								sources.map((source) => (
+									<div
+										key={source.id}
+										className="rounded-lg border border-gray-200 dark:border-gray-700 p-3"
+									>
+										<div className="flex flex-wrap items-start justify-between gap-3">
+											<div className="min-w-0">
+												<div className="flex items-center gap-2">
+													<p className="font-medium text-sm truncate">
+														{source.name}
+													</p>
+													<span
+														className={`text-xs ${source.enabled ? "text-green-600" : "text-gray-400"}`}
+													>
+														{source.enabled ? "已启用" : "已暂停"}
+													</span>
+												</div>
+												<p className="text-xs text-gray-500 dark:text-gray-400 truncate mt-1">
+													{source.url}
+												</p>
+												<p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+													{source.adapter} · 每 {source.interval_minutes} 分钟 ·
+													上次同步：{" "}
+													{source.last_synced_at
+														? new Date(source.last_synced_at).toLocaleString()
+														: "尚未同步"}
+												</p>
+												{source.last_error && (
+													<p className="text-xs text-red-600 mt-2" role="alert">
+														最近错误：{source.last_error}
+													</p>
+												)}
+											</div>
+											<div className="flex flex-wrap gap-2 shrink-0">
+												<button
+													type="button"
+													disabled={sourceActionId === source.id}
+													onClick={() => handleSyncSource(source)}
+													className="text-xs text-primary-600 hover:underline disabled:opacity-50"
+												>
+													立即同步
+												</button>
+												<button
+													type="button"
+													disabled={sourceActionId === source.id}
+													onClick={() => handleToggleSource(source)}
+													className="text-xs text-gray-600 dark:text-gray-300 hover:underline disabled:opacity-50"
+												>
+													{source.enabled ? "暂停" : "启用"}
+												</button>
+												<button
+													type="button"
+													onClick={() => {
+														setEditingSourceId(source.id);
+														setSourceForm({
+															name: source.name,
+															url: source.url,
+															adapter: source.adapter,
+															enabled: source.enabled,
+															interval_minutes: source.interval_minutes,
+														});
+													}}
+													className="text-xs text-gray-600 dark:text-gray-300 hover:underline"
+												>
+													编辑
+												</button>
+												<button
+													type="button"
+													onClick={() => handleDeleteSource(source)}
+													className="text-xs text-red-600 hover:underline"
+												>
+													删除
+												</button>
+											</div>
+										</div>
+									</div>
+								))
+							)}
+						</div>
+					</div>
+				</section>
 
 				{/* 抓取表单 */}
 				<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm p-5 mb-6">

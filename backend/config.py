@@ -17,6 +17,12 @@ class Settings(BaseSettings):
 
     UPLOAD_FOLDER: Path = BASE_DIR / "uploads"
     MAX_UPLOAD_SIZE: int = 500 * 1024 * 1024  # 500MB
+    MAX_COVER_SIZE: int = 10 * 1024 * 1024
+    MAX_UPLOAD_STORAGE_SIZE: int = 100 * 1024 * 1024 * 1024
+    MAX_SCRAPE_DOWNLOAD_SIZE: int = 500 * 1024 * 1024
+    SCRAPE_JOB_TIMEOUT_SECONDS: int = 7200
+    SCRAPE_JOB_RECOVERY_GRACE_SECONDS: int = 300
+    SCRAPER_EGRESS_PROXY: str = ""
     ALLOWED_VIDEO_EXTENSIONS: set = {"mp4", "avi", "mkv", "mov", "wmv", "flv"}
     ALLOWED_IMAGE_EXTENSIONS: set = {"jpg", "jpeg", "png", "gif", "webp"}
 
@@ -34,7 +40,12 @@ class Settings(BaseSettings):
 
     @property
     def YT_PROXY(self) -> str | None:
-        return os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or None
+        return (
+            self.SCRAPER_EGRESS_PROXY
+            or os.environ.get("HTTPS_PROXY")
+            or os.environ.get("HTTP_PROXY")
+            or None
+        )
 
     @property
     def YT_COOKIES_FILE(self) -> str | None:

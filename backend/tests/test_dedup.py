@@ -1,5 +1,7 @@
 """感知哈希去重 + 举报闭环 集成测试"""
 
+import hashlib
+from io import BytesIO
 import shutil
 import subprocess
 from pathlib import Path
@@ -173,6 +175,125 @@ async def test_upload_perceptual_duplicate_rejected(client):
     assert "重复" in res.json()["detail"]
 
 
+@pytest.mark.asyncio
+async def test_cover_reader_limits_bytes_read():
+    from fastapi import HTTPException
+    from app.routes.video.upload import MAX_COVER_SIZE, _read_cover_content
+
+    class OversizedCover:
+        requested_size = 0
+
+        async def read(self, size: int) -> bytes:
+            self.requested_size = size
+            return b"x" * size
+
+    cover = OversizedCover()
+    with pytest.raises(HTTPException) as exc_info:
+        await _read_cover_content(cover)
+
+    assert exc_info.value.status_code == 413
+    assert cover.requested_size == MAX_COVER_SIZE + 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_upload_does_not_reserve_duplicate_cache(client, monkeypatch):
+    import importlib
+
+    token = await _register_login(client, USER1)
+    upload_routes = importlib.import_module("app.routes.video.upload")
+    fingerprints = importlib.import_module("app.fingerprints")
+
+    async def probe_media(_path):
+        return 320, 240, 5
+
+    async def analyze_upload(_db, _path, _duration):
+        return None, []
+
+    monkeypatch.setattr(upload_routes, "_probe_media", probe_media)
+    monkeypatch.setattr(fingerprints, "analyze_upload", analyze_upload)
+
+    payload = b"\x00\x00\x00\x18ftypmp42retry"
+    cache_key = (await _user_id(USER1), hashlib.md5(payload).hexdigest())
+    from app.routes.video.helpers import _upload_cache
+
+    for _ in range(2):
+        response = await client.post(
+            "/api/video/upload",
+            headers={"Authorization": f"Bearer {token}"},
+            data={
+                "title": f"{TITLE_PREFIX} invalid category",
+                "description": "",
+                "tags": "",
+                "category": "__missing_category_for_upload_test__",
+            },
+            files={"video": ("retry.mp4", BytesIO(payload), "video/mp4")},
+        )
+        assert response.status_code == 400
+        assert "分类不存在" in response.json()["detail"]
+        assert cache_key not in _upload_cache
+
+
+@pytest.mark.asyncio
+async def test_failed_upload_persistence_releases_duplicate_reservation(
+    client, monkeypatch
+):
+    import importlib
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    token = await _register_login(client, USER1)
+    upload_routes = importlib.import_module("app.routes.video.upload")
+    fingerprints = importlib.import_module("app.fingerprints")
+
+    async def probe_media(_path):
+        return 320, 240, 5
+
+    async def analyze_upload(_db, _path, _duration):
+        return None, []
+
+    async def extract_cover(_video_path, _cover_filename):
+        return False
+
+    monkeypatch.setattr(upload_routes, "_probe_media", probe_media)
+    monkeypatch.setattr(upload_routes, "_extract_cover", extract_cover)
+    monkeypatch.setattr(fingerprints, "analyze_upload", analyze_upload)
+
+    payload = b"\x00\x00\x00\x18ftypmp42persist"
+    cache_key = (await _user_id(USER1), hashlib.md5(payload).hexdigest())
+    from app.routes.video.helpers import _upload_cache
+
+    original_commit = AsyncSession.commit
+    fail_next_commit = True
+
+    async def commit_once_fails(session):
+        nonlocal fail_next_commit
+        if fail_next_commit:
+            fail_next_commit = False
+            raise RuntimeError("simulated commit failure")
+        await original_commit(session)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_once_fails)
+
+    async def upload():
+        return await client.post(
+            "/api/video/upload",
+            headers={"Authorization": f"Bearer {token}"},
+            data={
+                "title": f"{TITLE_PREFIX} persistence retry",
+                "description": "",
+                "tags": "",
+            },
+            files={"video": ("retry.mp4", BytesIO(payload), "video/mp4")},
+        )
+
+    failed = await upload()
+    assert failed.status_code == 500
+    assert cache_key not in _upload_cache
+
+    retried = await upload()
+    assert retried.status_code == 201, retried.text
+    assert cache_key in _upload_cache
+
+
 # ---------- 下架 → banned 指纹 → 拦截再上传 ----------
 
 @pytest.mark.asyncio
@@ -273,3 +394,53 @@ async def test_my_reports_and_batch_resolution(client):
     r2 = res.json()["reports"][0]
     assert r2["status"] == "resolved"
     assert r2["resolved_at"] is not None
+
+
+# ---------- 封面抽取：ffmpeg 退出码 0 但不写出文件的情况 ----------
+
+def _make_cover_src_video(tmp_path: Path, name: str = "src.mp4", duration: str = "5") -> Path:
+    out = tmp_path / name
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", f"testsrc2=duration={duration}:size=320x240:rate=30",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)],
+        check=True, timeout=60,
+    )
+    return out
+
+
+def _extract_legacy(src: Path, out: Path) -> bool:
+    """旧 _extract_cover：仅看 ffmpeg 退出码（不校验输出文件）。"""
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-ss", "00:00:01",
+         "-frames:v", "1", "-q:v", "2", str(out)],
+        capture_output=True,
+    )
+    return r.returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_extract_cover_does_not_claim_success_without_output(tmp_path):
+    """时长不足 1 秒的视频：ffmpeg -ss 00:00:01 退出 0 但不写文件。
+
+    旧 _extract_cover 据此返回 True，DB 里留下不存在的 cover_image，
+    /cover 返回 404、列表显示空占位。修复后必须 False（或真实生成文件）。
+    """
+    from app.routes.video import helpers
+
+    src = _make_cover_src_video(tmp_path, "short.mp4", duration="0.5")
+    out = tmp_path / "cover.jpg"
+
+    # 测试前提：旧判据会误判为成功，但文件并不存在
+    assert _extract_legacy(src, out) is True
+    assert not out.exists(), "测试前提：旧命令应退出 0 但不产出文件"
+
+    ok = await helpers._extract_cover(src, "cover.jpg")
+    generated = settings.UPLOAD_FOLDER / "cover.jpg"
+
+    # 关键：不能“返回 True 但文件不存在”
+    if ok:
+        assert generated.is_file(), "修复后必须真的生成封面文件"
+        assert generated.stat().st_size > 0
+    else:
+        assert not generated.exists()

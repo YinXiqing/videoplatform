@@ -12,7 +12,10 @@ async function searchVideos(query: string, sort: string, tag: string) {
 		if (query) params.set("search", query);
 		if (tag) params.set("tag", tag);
 		const res = await serverFetch(`/api/video/list?${params}`);
-		if (!res.ok) return { videos: [], total: 0, pages: 1, tags: [] };
+		if (!res.ok) {
+			console.error(`Failed to load search results: HTTP ${res.status}`);
+			return { videos: [], total: 0, pages: 1, tags: [], loadError: true };
+		}
 		const data = await res.json();
 		const tagSet = new Set<string>();
 		data.videos.forEach((v: Video) =>
@@ -23,9 +26,11 @@ async function searchVideos(query: string, sort: string, tag: string) {
 			total: data.total,
 			pages: data.pages,
 			tags: [...tagSet],
+			loadError: false,
 		};
-	} catch {
-		return { videos: [], total: 0, pages: 1, tags: [] };
+	} catch (error) {
+		console.error("Failed to load search results:", error);
+		return { videos: [], total: 0, pages: 1, tags: [], loadError: true };
 	}
 }
 
@@ -44,7 +49,11 @@ export default async function SearchPage({
 	searchParams: Promise<{ search?: string; sort?: string; tag?: string }>;
 }) {
 	const { search: query = "", sort = "newest", tag = "" } = await searchParams;
-	const { videos, total, pages, tags } = await searchVideos(query, sort, tag);
+	const { videos, total, pages, tags, loadError } = await searchVideos(
+		query,
+		sort,
+		tag,
+	);
 
 	return (
 		<SearchResults
@@ -53,6 +62,7 @@ export default async function SearchPage({
 			initialPages={pages}
 			initialTags={tags}
 			query={query}
+			initialLoadError={loadError}
 		/>
 	);
 }

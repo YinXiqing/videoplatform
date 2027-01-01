@@ -1,10 +1,15 @@
 "use client";
+import { Video as VideoIcon } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import ContentLoadingOverlay from "@/components/ContentLoadingOverlay";
+import EmptyState from "@/components/EmptyState";
+import RequestErrorState from "@/components/RequestErrorState";
 import VideoPreviewModal from "@/components/VideoPreviewModal";
+import { VideoRowsSkeleton } from "@/components/VideoSkeletons";
 import { useModalDismiss } from "@/hooks/useModalDismiss";
 import api from "@/lib/api";
 import { getTranscodeLabel } from "@/lib/transcode";
@@ -68,6 +73,7 @@ function transcodeBadge(status: Video["transcode_status"], progress: number) {
 }
 
 type EditingVideo = Video & { tags: string[] };
+type VideoStatusFilter = "all" | "approved" | "pending" | "rejected";
 type ConfirmState = {
 	isOpen: boolean;
 	type?: string;
@@ -76,13 +82,42 @@ type ConfirmState = {
 	onConfirm?: () => void;
 };
 
+const tabs: { id: VideoStatusFilter; label: string }[] = [
+	{ id: "all", label: "全部" },
+	{ id: "approved", label: "已通过" },
+	{ id: "pending", label: "审核中" },
+	{ id: "rejected", label: "已拒绝" },
+];
+
+const emptyVideoStates: Record<
+	VideoStatusFilter,
+	{ title: string; description: string }
+> = {
+	all: {
+		title: "还没有上传视频",
+		description: "上传视频后，可以在这里管理内容和审核状态。",
+	},
+	approved: {
+		title: "暂无已通过的视频",
+		description: "审核通过的视频会显示在这里。",
+	},
+	pending: {
+		title: "暂无审核中的视频",
+		description: "等待审核的视频会显示在这里。",
+	},
+	rejected: {
+		title: "暂无被拒绝的视频",
+		description: "被拒绝的视频会显示在这里。",
+	},
+};
+
 export default function MyVideos() {
 	const [videos, setVideos] = useState<Video[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [loadError, setLoadError] = useState("");
 	const [actionError, setActionError] = useState("");
 	const [retryingId, setRetryingId] = useState<number | null>(null);
-	const [activeTab, setActiveTab] = useState("all");
+	const [activeTab, setActiveTab] = useState<VideoStatusFilter>("all");
 	const [editing, setEditing] = useState<EditingVideo | null>(null);
 	const [confirm, setConfirm] = useState<ConfirmState>({ isOpen: false });
 	const [preview, setPreview] = useState<Video | null>(null);
@@ -178,12 +213,6 @@ export default function MyVideos() {
 			},
 		});
 
-	const tabs = [
-		{ id: "all", label: "全部" },
-		{ id: "approved", label: "已通过" },
-		{ id: "pending", label: "审核中" },
-		{ id: "rejected", label: "已拒绝" },
-	];
 	return (
 		<RequireAuth>
 			<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
@@ -227,169 +256,182 @@ export default function MyVideos() {
 					)}
 
 					<div className="bg-white dark:bg-[#1f1f1f] rounded-b-xl shadow-sm">
-						{loading ? (
-							<div className="p-8 space-y-4">
-								{[...Array(3)].map((_, i) => (
-									<div
-										key={i}
-										className="flex items-center space-x-4 animate-pulse"
-									>
-										<div className="w-40 h-24 bg-gray-200 dark:bg-[#333] rounded-lg" />
-										<div className="flex-1">
-											<div className="h-4 bg-gray-200 dark:bg-[#333] rounded w-1/3 mb-2" />
-											<div className="h-3 bg-gray-200 dark:bg-[#333] rounded w-1/4" />
-										</div>
-									</div>
-								))}
-							</div>
-						) : loadError ? (
-							<div className="p-8 text-center" role="alert">
-								<p className="text-sm text-red-600 dark:text-red-400 mb-3">
-									{loadError}
-								</p>
-								<button
-									type="button"
-									onClick={() => fetchVideos(page)}
-									className="px-4 py-2 text-sm rounded-lg bg-primary-600 text-white hover:bg-primary-700"
-								>
-									重试
-								</button>
-							</div>
+						{loading && videos.length === 0 ? (
+							<VideoRowsSkeleton count={3} variant="management" />
+						) : loadError && videos.length === 0 ? (
+							<RequestErrorState
+								title="视频加载失败"
+								description={loadError}
+								onRetry={() => fetchVideos(page)}
+							/>
 						) : videos.length > 0 ? (
-							<div className="divide-y divide-gray-100 dark:divide-gray-800">
-								{videos.map((v) => (
-									<div
-										key={v.id}
-										className="px-4 sm:px-6 py-4 hover:bg-gray-50 dark:hover:bg-gray-800"
-									>
-										<div className="flex gap-3 sm:gap-4">
-											{/* 封面 */}
+							<>
+								<ContentLoadingOverlay
+									active={loading}
+									label="正在更新我的视频"
+								>
+									<div className="divide-y divide-gray-100 dark:divide-gray-800">
+										{videos.map((v) => (
 											<div
-												className="relative w-28 h-18 sm:w-32 sm:h-20 bg-gray-900 rounded-lg overflow-hidden flex-shrink-0 cursor-pointer"
-												style={{ height: "4.5rem" }}
-												onClick={() => setPreview(v)}
+												key={v.id}
+												className="px-4 sm:px-6 py-4 hover:bg-gray-50 dark:hover:bg-gray-800"
 											>
-												{v.cover_image ? (
-													<Image
-														src={`/api/video/cover/${v.id}`}
-														alt={v.title}
-														fill
-														className="object-cover"
-														sizes="128px"
-													/>
-												) : (
-													<div className="w-full h-full bg-gradient-to-br from-primary-400 to-primary-600" />
-												)}
-												<div className="absolute bottom-1 right-1 bg-black/70 text-white text-xs px-1 py-0.5 rounded">
-													{dur(v.duration)}
-												</div>
-											</div>
-											{/* 内容 */}
-											<div className="flex-1 min-w-0">
-												<div className="flex items-start justify-between gap-2">
-													<h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 line-clamp-2 flex-1">
-														<Link
-															href={`/video/${v.id}`}
-															className="hover:text-primary-600"
-														>
-															{v.title}
-														</Link>
-													</h3>
-													<div className="flex flex-wrap justify-end gap-2">
-														{statusBadge(v.status)}
-														{v.status !== "rejected" &&
-															transcodeBadge(
-																v.transcode_status,
-																v.transcode_progress,
-															)}
+												<div className="flex gap-3 sm:gap-4">
+													{/* 封面 */}
+													<div
+														className="relative w-28 h-18 sm:w-32 sm:h-20 bg-gray-900 rounded-lg overflow-hidden flex-shrink-0 cursor-pointer"
+														style={{ height: "4.5rem" }}
+														onClick={() => setPreview(v)}
+													>
+														{v.cover_image ? (
+															<Image
+																src={`/api/video/cover/${v.id}`}
+																alt={v.title}
+																fill
+																className="object-cover"
+																sizes="128px"
+															/>
+														) : (
+															<div className="w-full h-full bg-gradient-to-br from-primary-400 to-primary-600" />
+														)}
+														<div className="absolute bottom-1 right-1 bg-black/70 text-white text-xs px-1 py-0.5 rounded">
+															{dur(v.duration)}
+														</div>
 													</div>
-												</div>
-												<p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
-													{fmt(v.view_count)} 次观看 ·{" "}
-													{new Date(v.created_at).toLocaleDateString()}
-												</p>
-												{v.status !== "rejected" &&
-													v.transcode_status === "failed" && (
-														<div className="mt-2 flex flex-wrap items-center gap-3">
-															<p className="text-xs text-red-600 dark:text-red-400">
-																{v.transcode_error ||
-																	"视频处理失败，可重新提交转码。"}
-															</p>
+													{/* 内容 */}
+													<div className="flex-1 min-w-0">
+														<div className="flex items-start justify-between gap-2">
+															<h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 line-clamp-2 flex-1">
+																<Link
+																	href={`/video/${v.id}`}
+																	className="hover:text-primary-600"
+																>
+																	{v.title}
+																</Link>
+															</h3>
+															<div className="flex flex-wrap justify-end gap-2">
+																{statusBadge(v.status)}
+																{v.status !== "rejected" &&
+																	transcodeBadge(
+																		v.transcode_status,
+																		v.transcode_progress,
+																	)}
+															</div>
+														</div>
+														<p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
+															{fmt(v.view_count)} 次观看 ·{" "}
+															{new Date(v.created_at).toLocaleDateString()}
+														</p>
+														{v.status !== "rejected" &&
+															v.transcode_status === "failed" && (
+																<div className="mt-2 flex flex-wrap items-center gap-3">
+																	<p className="text-xs text-red-600 dark:text-red-400">
+																		{v.transcode_error ||
+																			"视频处理失败，可重新提交转码。"}
+																	</p>
+																	<button
+																		type="button"
+																		onClick={() => retryTranscode(v.id)}
+																		disabled={retryingId === v.id}
+																		className="px-2.5 py-1 text-xs rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
+																	>
+																		{retryingId === v.id
+																			? "正在提交..."
+																			: "重试转码"}
+																	</button>
+																</div>
+															)}
+														<div className="flex items-center gap-2 mt-2">
 															<button
-																type="button"
-																onClick={() => retryTranscode(v.id)}
-																disabled={retryingId === v.id}
-																className="px-2.5 py-1 text-xs rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
+																onClick={() => setPreview(v)}
+																className="px-2.5 py-1 bg-blue-600 text-white text-xs rounded-lg hover:bg-blue-700"
 															>
-																{retryingId === v.id
-																	? "正在提交..."
-																	: "重试转码"}
+																预览
+															</button>
+															<button
+																onClick={() =>
+																	setEditing({ ...v, tags: v.tags ?? [] })
+																}
+																className="p-1.5 text-gray-400 hover:text-blue-600"
+															>
+																<svg
+																	className="w-4 h-4"
+																	fill="none"
+																	stroke="currentColor"
+																	viewBox="0 0 24 24"
+																>
+																	<path
+																		strokeLinecap="round"
+																		strokeLinejoin="round"
+																		strokeWidth={2}
+																		d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
+																	/>
+																</svg>
+															</button>
+															<button
+																onClick={() => deleteVideo(v.id)}
+																className="p-1.5 text-gray-400 hover:text-red-600"
+															>
+																<svg
+																	className="w-4 h-4"
+																	fill="none"
+																	stroke="currentColor"
+																	viewBox="0 0 24 24"
+																>
+																	<path
+																		strokeLinecap="round"
+																		strokeLinejoin="round"
+																		strokeWidth={2}
+																		d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+																	/>
+																</svg>
 															</button>
 														</div>
-													)}
-												<div className="flex items-center gap-2 mt-2">
-													<button
-														onClick={() => setPreview(v)}
-														className="px-2.5 py-1 bg-blue-600 text-white text-xs rounded-lg hover:bg-blue-700"
-													>
-														预览
-													</button>
-													<button
-														onClick={() =>
-															setEditing({ ...v, tags: v.tags ?? [] })
-														}
-														className="p-1.5 text-gray-400 hover:text-blue-600"
-													>
-														<svg
-															className="w-4 h-4"
-															fill="none"
-															stroke="currentColor"
-															viewBox="0 0 24 24"
-														>
-															<path
-																strokeLinecap="round"
-																strokeLinejoin="round"
-																strokeWidth={2}
-																d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
-															/>
-														</svg>
-													</button>
-													<button
-														onClick={() => deleteVideo(v.id)}
-														className="p-1.5 text-gray-400 hover:text-red-600"
-													>
-														<svg
-															className="w-4 h-4"
-															fill="none"
-															stroke="currentColor"
-															viewBox="0 0 24 24"
-														>
-															<path
-																strokeLinecap="round"
-																strokeLinejoin="round"
-																strokeWidth={2}
-																d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-															/>
-														</svg>
-													</button>
+													</div>
 												</div>
 											</div>
-										</div>
+										))}
 									</div>
-								))}
-							</div>
+								</ContentLoadingOverlay>
+								{loadError && (
+									<div className="p-4">
+										<RequestErrorState
+											title="视频加载失败"
+											description={loadError}
+											onRetry={() => fetchVideos(page)}
+										/>
+									</div>
+								)}
+							</>
 						) : (
-							<div className="text-center py-16">
-								<h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">
-									暂无视频
-								</h3>
-							</div>
+							<EmptyState
+								icon={VideoIcon}
+								title={emptyVideoStates[activeTab].title}
+								description={emptyVideoStates[activeTab].description}
+							>
+								{activeTab === "all" ? (
+									<Link
+										href="/upload"
+										className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+									>
+										上传视频
+									</Link>
+								) : (
+									<button
+										type="button"
+										onClick={() => setActiveTab("all")}
+										className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+									>
+										查看全部视频
+									</button>
+								)}
+							</EmptyState>
 						)}
 						{totalPages > 1 && (
 							<div className="flex justify-center items-center gap-2 py-4 border-t border-gray-100 dark:border-gray-800">
 								<button
 									onClick={() => setPage((p) => Math.max(1, p - 1))}
-									disabled={page === 1}
+									disabled={loading || page === 1}
 									className="px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800"
 								>
 									上一页
@@ -399,7 +441,7 @@ export default function MyVideos() {
 								</span>
 								<button
 									onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-									disabled={page === totalPages}
+									disabled={loading || page === totalPages}
 									className="px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-40 hover:bg-gray-50 dark:hover:bg-gray-800"
 								>
 									下一页

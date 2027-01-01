@@ -1,6 +1,6 @@
 """作者主页：公开资料、视频、关注、收藏"""
 
-import uuid, aiofiles
+import uuid, aiofiles, asyncio
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy import select, func, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +11,12 @@ from app.deps import get_db, get_current_user, get_optional_user
 from app.models import User, Video, Follow, Favorite
 from config import settings
 from app.routes.video.helpers import _check_image_magic, _ext, paginate
+from app.logger import logger
+from app.storage import (
+    StorageQuotaExceeded,
+    release_storage_reservation,
+    reserve_storage,
+)
 
 router = APIRouter(prefix="/api/user", tags=["user"])
 
@@ -138,9 +144,25 @@ async def upload_avatar(avatar: UploadFile = File(...),
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(413, "头像文件太大")
 
+    try:
+        reservation_token = await asyncio.to_thread(reserve_storage, len(content))
+    except StorageQuotaExceeded as e:
+        raise HTTPException(507, str(e)) from e
     filename = f"avatar_{user.id}_{uuid.uuid4().hex}.{ext}"
-    async with aiofiles.open(settings.UPLOAD_FOLDER / filename, "wb") as f:
-        await f.write(content)
+    try:
+        async with aiofiles.open(settings.UPLOAD_FOLDER / filename, "wb") as f:
+            await f.write(content)
+    finally:
+        try:
+            await asyncio.to_thread(
+                release_storage_reservation, reservation_token
+            )
+        except Exception as e:
+            logger.warning(
+                "avatar_storage_reservation_release_failed",
+                reservation=reservation_token,
+                error=str(e),
+            )
 
     # 删除旧头像
     if user.avatar:

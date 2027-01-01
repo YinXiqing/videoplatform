@@ -53,10 +53,17 @@ async def _user_id(username: str) -> int:
         return (await db.execute(select(User.id).where(User.username == username))).scalar_one()
 
 
-async def _make_video(user_id: int) -> int:
+async def _make_video(
+    user_id: int,
+    status: str = "approved",
+    filename: str = "__nofile__.mp4",
+    cover_image: str | None = None,
+    hls_ready: bool = False,
+) -> int:
     async with AsyncSessionLocal() as db:
-        v = Video(title=f"{TITLE_PREFIX} video", filename="__nofile__.mp4",
-                  status="approved", user_id=user_id)
+        v = Video(title=f"{TITLE_PREFIX} video", filename=filename,
+                  status=status, user_id=user_id,
+                  cover_image=cover_image, hls_ready=hls_ready)
         db.add(v)
         await db.commit()
         await db.refresh(v)
@@ -136,3 +143,71 @@ async def test_build_hls_progress_callback():
     assert (hls_dir / "index.m3u8").exists()
     assert pcts, "进度回调未触发"
     assert max(pcts) >= 90, f"进度未达到 90%: {pcts}"
+
+
+@pytest.mark.asyncio
+async def test_pending_video_media_is_private(client, tmp_path, monkeypatch):
+    owner_token = await _register_login(client, USER1)
+    other_token = await _register_login(client, USER2)
+    video_id = await _make_video(
+        await _user_id(USER1),
+        status="pending",
+        filename="pending.mp4",
+        cover_image="pending.jpg",
+        hls_ready=True,
+    )
+    (tmp_path / "pending.mp4").write_bytes(b"video")
+    (tmp_path / "pending.jpg").write_bytes(b"cover")
+    hls_dir = tmp_path / "hls" / str(video_id)
+    hls_dir.mkdir(parents=True)
+    (hls_dir / "index.m3u8").write_text("#EXTM3U\n")
+
+    import importlib
+
+    play_routes = importlib.import_module("app.routes.video.play")
+    monkeypatch.setattr(
+        play_routes,
+        "settings",
+        SimpleNamespace(UPLOAD_FOLDER=tmp_path, TRUST_PROXY=False),
+    )
+
+    async def record_view(_video_id):
+        return True
+
+    monkeypatch.setattr("app.counters.record_view", record_view)
+    paths = [
+        f"/api/video/stream/{video_id}",
+        f"/api/video/file/{video_id}",
+        f"/api/video/hls/{video_id}/index.m3u8",
+        f"/api/video/cover/{video_id}",
+    ]
+
+    for path in paths[:3]:
+        assert (await client.get(path)).status_code == 403
+        assert (
+            await client.get(path, headers={"Authorization": f"Bearer {other_token}"})
+        ).status_code == 403
+    assert (await client.get(paths[3])).status_code == 404
+    assert (
+        await client.get(paths[3], headers={"Authorization": f"Bearer {other_token}"})
+    ).status_code == 404
+    assert (
+        await client.get(
+            f"/api/video/download/{video_id}",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+    ).status_code == 403
+
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    for path in paths[:3]:
+        response = await client.get(path, headers=owner_headers)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+    assert (
+        await client.get(paths[3], headers=owner_headers)
+    ).headers["cache-control"] == "private, no-store"
+    assert (
+        await client.get(
+            f"/api/video/download/{video_id}", headers=owner_headers
+        )
+    ).headers["cache-control"] == "private, no-store"

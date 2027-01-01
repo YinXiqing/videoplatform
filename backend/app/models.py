@@ -82,6 +82,7 @@ class Video(Base):
         String(20), default="not_required", server_default="not_required"
     )
     transcode_error: Mapped[str | None] = mapped_column(Text)
+    storage_reservation_token: Mapped[str | None] = mapped_column(String(32))
     width: Mapped[int] = mapped_column(Integer, default=0)  # 已按旋转元数据修正
     height: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
@@ -267,6 +268,7 @@ class ScrapedVideoInfo(Base):
     # 下载状态
     download_status: Mapped[str] = mapped_column(String(20), default="none")  # none/downloading/done/failed
     download_progress: Mapped[int] = mapped_column(Integer, default=0)
+    download_queued_at: Mapped[datetime | None] = mapped_column(DateTime)
     local_filename: Mapped[str | None] = mapped_column(String(255))
     is_m3u8: Mapped[bool] = mapped_column(Boolean, default=False)
     video_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -276,6 +278,10 @@ class ScrapedVideoInfo(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     source_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("scrape_sources.id", ondelete="SET NULL"), nullable=True, index=True)
     canonical_url: Mapped[str | None] = mapped_column(Text, index=True)
+
+    __table_args__ = (
+        Index("ix_scraped_videos_download_queue", "download_status", "download_queued_at"),
+    )
 
 
 class ScrapeSource(Base):
@@ -317,4 +323,10 @@ class ScrapeAttempt(Base):
     error_code: Mapped[str | None] = mapped_column(String(50))
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    storage_reservation_token: Mapped[str | None] = mapped_column(String(32))
+
+    __table_args__ = (
+        Index("ix_scrape_attempts_status_heartbeat", "status", "heartbeat_at"),
+    )

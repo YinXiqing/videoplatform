@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import CategoryDirectory from "@/app/categories/CategoryDirectory";
 import { serverFetch } from "@/lib/server-api";
 import type { Category } from "@/types";
 
@@ -8,58 +8,49 @@ export const metadata: Metadata = {
 	description: "浏览视频平台的全部内容分类",
 };
 
-async function getCategories(): Promise<Category[]> {
+export const dynamic = "force-dynamic";
+
+interface CategoriesResult {
+	categories: Category[];
+	loadError: boolean;
+}
+
+async function getCategories(): Promise<CategoriesResult> {
 	try {
 		const res = await serverFetch("/api/video/categories");
-		if (!res.ok) return [];
-		return (await res.json()).categories || [];
-	} catch {
-		return [];
+		if (!res.ok) {
+			console.error(`Failed to load categories: HTTP ${res.status}`);
+			return { categories: [], loadError: true };
+		}
+		return {
+			categories: (await res.json()).categories || [],
+			loadError: false,
+		};
+	} catch (error) {
+		console.error("Failed to load categories:", error);
+		return { categories: [], loadError: true };
 	}
 }
 
 export default async function CategoriesPage() {
-	const categories = await getCategories();
+	const { categories, loadError } = await getCategories();
 
 	return (
 		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f]">
-			<section className="mx-auto px-4 sm:px-6 lg:px-4 py-4">
-				<h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 mb-4">
-					全部分类
-				</h1>
-				{categories.length > 0 ? (
-					<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-						{categories.map((c) => (
-							<Link
-								key={c.id}
-								href={`/category/${c.slug}`}
-								className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm p-5 hover:shadow-lg hover:scale-[1.01] transition-all"
-							>
-								<div className="flex items-center justify-between mb-2">
-									<span className="w-10 h-10 rounded-lg bg-primary-50 dark:bg-primary-900/30 text-primary-600 dark:text-primary-400 flex items-center justify-center text-lg font-bold shrink-0">
-										{c.name.charAt(0)}
-									</span>
-									<span className="text-xs text-gray-400 dark:text-gray-500">
-										{c.video_count} 个视频
-									</span>
-								</div>
-								<h2 className="font-semibold text-gray-900 dark:text-gray-100">
-									{c.name}
-								</h2>
-								{c.description && (
-									<p className="text-sm text-gray-500 dark:text-gray-400 mt-1 line-clamp-2">
-										{c.description}
-									</p>
-								)}
-							</Link>
-						))}
-					</div>
-				) : (
-					<p className="text-center py-16 text-gray-400 dark:text-gray-500">
-						暂无分类
+			<div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8 2xl:max-w-[96rem]">
+				<header className="mb-6">
+					<p className="mb-1 text-sm font-medium text-primary-600 dark:text-primary-400">
+						内容导航
 					</p>
-				)}
-			</section>
+					<h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 sm:text-3xl">
+						全部分类
+					</h1>
+					<p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
+						按已审核视频数量排序，选择分类快速浏览内容。
+					</p>
+				</header>
+				<CategoryDirectory categories={categories} loadError={loadError} />
+			</div>
 		</div>
 	);
 }

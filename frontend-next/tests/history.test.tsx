@@ -144,6 +144,32 @@ describe("history page", () => {
 		expect(mocks.get).toHaveBeenCalledTimes(2);
 	});
 
+	it("lets users leave the unfinished-only empty state", async () => {
+		mocks.get.mockResolvedValue({
+			data: { history: [], total: 0, pages: 0 },
+		});
+
+		render(<HistoryPage />);
+		await screen.findByRole("heading", { name: "暂无观看记录" });
+		fireEvent.click(screen.getByRole("button", { name: "未看完" }));
+		expect(
+			await screen.findByRole("heading", { name: "没有未看完的视频" }),
+		).toBeTruthy();
+
+		fireEvent.click(screen.getByRole("button", { name: "查看全部记录" }));
+		await waitFor(() =>
+			expect(mocks.get).toHaveBeenLastCalledWith("/video/history", {
+				params: {
+					page: 1,
+					per_page: 20,
+					unfinished: false,
+					sort_by: "watched_at",
+					sort_order: "desc",
+				},
+			}),
+		);
+	});
+
 	it("sorts history by playback progress on the server", async () => {
 		mocks.get
 			.mockResolvedValueOnce({

@@ -70,4 +70,22 @@ describe("authentication forms", () => {
 		render(<ForgotPassword />);
 		expect(screen.getByLabelText("邮箱地址")).toBeTruthy();
 	});
+
+	it("uses consistent card width, padding, and form spacing across auth pages", () => {
+		const pages = [
+			{ title: "欢迎回来", render: () => render(<Login />) },
+			{ title: "创建账号", render: () => render(<Register />) },
+			{ title: "忘记密码", render: () => render(<ForgotPassword />) },
+		];
+
+		for (const page of pages) {
+			const { unmount } = page.render();
+			const card = screen.getByRole("region", { name: page.title });
+			expect(card.className).toContain("max-w-md");
+			expect(card.className).toContain("p-6");
+			expect(card.className).toContain("sm:p-8");
+			expect(card.querySelector("form")?.className).toContain("space-y-4");
+			unmount();
+		}
+	});
 });

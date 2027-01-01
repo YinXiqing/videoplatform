@@ -1,4 +1,14 @@
 "use client";
+import {
+	Flag,
+	Heart,
+	History,
+	Rss,
+	Shield,
+	UserRound,
+	Video,
+} from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import Toast from "@/components/Toast";
@@ -15,6 +25,23 @@ export default function Profile() {
 		msg: string;
 		type: "success" | "error";
 	} | null>(null);
+	const shortcuts = user
+		? [
+				{
+					href: `/user/${user.id}`,
+					label: "我的频道",
+					icon: UserRound,
+				},
+				{ href: "/subscriptions", label: "订阅动态", icon: Rss },
+				{ href: "/history", label: "历史记录", icon: History },
+				{ href: "/favorites", label: "我的收藏", icon: Heart },
+				{ href: "/my-videos", label: "我的视频", icon: Video },
+				{ href: "/my-reports", label: "我的举报", icon: Flag },
+				...(user.role === "admin"
+					? [{ href: "/admin", label: "管理后台", icon: Shield }]
+					: []),
+			]
+		: [];
 
 	const showToast = (msg: string, type: "success" | "error" = "success") =>
 		setToast({ msg, type });
@@ -48,9 +75,24 @@ export default function Profile() {
 		<RequireAuth>
 			<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
 				<div className="max-w-lg mx-auto px-4">
-					<h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 mb-8">
-						个人资料
+					<h1 className="mb-6 text-2xl font-bold text-gray-900 dark:text-gray-100">
+						个人中心
 					</h1>
+					<nav
+						aria-label="个人中心快捷入口"
+						className="mb-6 grid grid-cols-2 gap-3 md:hidden"
+					>
+						{shortcuts.map(({ href, label, icon: Icon }) => (
+							<Link
+								key={href}
+								href={href}
+								className="flex min-h-16 items-center gap-3 rounded-xl border border-gray-200 bg-white p-3 text-sm font-medium text-gray-700 shadow-sm transition-colors hover:border-primary-300 hover:text-primary-700 dark:border-gray-800 dark:bg-[#1f1f1f] dark:text-gray-200 dark:hover:border-primary-700 dark:hover:text-primary-300"
+							>
+								<Icon className="h-5 w-5 shrink-0 text-primary-600 dark:text-primary-400" />
+								{label}
+							</Link>
+						))}
+					</nav>
 					<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm p-6 mb-6">
 						<div className="flex items-center space-x-4 mb-6">
 							<div className="w-16 h-16 bg-primary-100 rounded-full flex items-center justify-center">

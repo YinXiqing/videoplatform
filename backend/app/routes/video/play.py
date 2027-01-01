@@ -3,7 +3,7 @@
 import re, asyncio, json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,15 +32,29 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _can_access_video(video: Video, user: Optional[User]) -> bool:
+    return video.status == "approved" or (
+        user is not None and (user.id == video.user_id or user.role == "admin")
+    )
+
+
+def _media_cache_control(video: Video, max_age: int) -> str:
+    if video.status == "approved":
+        return f"public, max-age={max_age}"
+    return "private, no-store"
+
+
 @router.get("/stream/{video_id}")
-async def stream_video(request: Request, video_id: int, db: AsyncSession = Depends(get_db),
+async def stream_video(request: Request, video_id: int, response: Response,
+                       db: AsyncSession = Depends(get_db),
                        user: Optional[User] = Depends(get_optional_user)):
     video = await db.get(Video, video_id)
     if not video:
         raise HTTPException(404)
-    if video.status not in ("approved", "pending"):
-        if not user or (user.id != video.user_id and user.role != "admin"):
-            raise HTTPException(403, "访问被拒绝")
+    if not _can_access_video(video, user):
+        raise HTTPException(403, "访问被拒绝")
+    if video.status != "approved":
+        response.headers["Cache-Control"] = "private, no-store"
     import time as _time
     should_count = True
     if user:
@@ -80,14 +94,13 @@ async def serve_file(video_id: int, db: AsyncSession = Depends(get_db),
     video = await db.get(Video, video_id)
     if not video:
         raise HTTPException(404)
-    if video.status not in ("approved", "pending"):
-        if not user or (user.id != video.user_id and user.role != "admin"):
-            raise HTTPException(403)
+    if not _can_access_video(video, user):
+        raise HTTPException(403)
     path = settings.UPLOAD_FOLDER / video.filename
     if not path.exists():
         raise HTTPException(404)
     return FileResponse(path, media_type="video/mp4",
-                        headers={"Cache-Control": "public, max-age=86400"})
+                        headers={"Cache-Control": _media_cache_control(video, 86400)})
 
 
 @router.get("/hls/{video_id}/{filename}")
@@ -96,15 +109,20 @@ async def serve_hls(video_id: int, filename: str, db: AsyncSession = Depends(get
     video = await db.get(Video, video_id)
     if not video or not video.hls_ready:
         raise HTTPException(404)
-    if video.status not in ("approved", "pending"):
-        if not user or (user.id != video.user_id and user.role != "admin"):
-            raise HTTPException(403)
+    if not _can_access_video(video, user):
+        raise HTTPException(403)
     path = settings.UPLOAD_FOLDER / "hls" / str(video_id) / filename
     if not path.exists():
         raise HTTPException(404)
     ct = "application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/mp2t"
     return FileResponse(path, media_type=ct,
-                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+                        headers={
+                            "Cache-Control": (
+                                "public, max-age=31536000, immutable"
+                                if video.status == "approved"
+                                else "private, no-store"
+                            )
+                        })
 
 
 @router.get("/cover/{video_id}")
@@ -113,14 +131,15 @@ async def get_cover(video_id: int, db: AsyncSession = Depends(get_db),
     video = await db.get(Video, video_id)
     if not video or not video.cover_image:
         raise HTTPException(404)
-    if video.status != "approved":
-        if not user or (user.id != video.user_id and user.role != "admin"):
-            raise HTTPException(404)
+    if not _can_access_video(video, user):
+        raise HTTPException(404)
     if video.cover_image.startswith("http"):
         local = await _cache_remote_cover(video.cover_image, video.page_url or video.cover_image)
         if not local.startswith("http"):
             return FileResponse(settings.UPLOAD_FOLDER / local,
-                                headers={"Cache-Control": "public, max-age=86400"})
+                                headers={
+                                    "Cache-Control": _media_cache_control(video, 86400)
+                                })
         async def _gen():
             try:
                 referer = video.page_url or video.cover_image
@@ -139,11 +158,27 @@ async def get_cover(video_id: int, db: AsyncSession = Depends(get_db),
             ct = "image/png"
         elif video.cover_image.split("?")[0].endswith(".webp"):
             ct = "image/webp"
-        return StreamingResponse(_gen(), media_type=ct)
+        headers = (
+            {}
+            if video.status == "approved"
+            else {"Cache-Control": "private, no-store"}
+        )
+        return StreamingResponse(_gen(), media_type=ct, headers=headers)
     path = settings.UPLOAD_FOLDER / video.cover_image
     if not path.exists():
-        raise HTTPException(404)
-    return FileResponse(path, headers={"Cache-Control": "public, max-age=86400"})
+        # 封面文件缺失（上传时抽取失败、文件被清理等）：退回用视频首帧生成封面，
+        # 避免列表/详情显示空白占位
+        from app.routes.video.helpers import _extract_cover
+        source = settings.UPLOAD_FOLDER / video.filename
+        if not source.is_file():
+            raise HTTPException(404)
+        fallback = f"cover_{video.id}_fallback.jpg"
+        if not await _extract_cover(source, fallback):
+            raise HTTPException(404)
+        path = settings.UPLOAD_FOLDER / fallback
+    return FileResponse(
+        path, headers={"Cache-Control": _media_cache_control(video, 86400)}
+    )
 
 
 @router.get("/download/{video_id}")
@@ -152,9 +187,8 @@ async def download_video(video_id: int, db: AsyncSession = Depends(get_db),
     video = await db.get(Video, video_id)
     if not video:
         raise HTTPException(404)
-    if video.status != "approved":
-        if not user or (user.id != video.user_id and user.role != "admin"):
-            raise HTTPException(403)
+    if not _can_access_video(video, user):
+        raise HTTPException(403)
     path = settings.UPLOAD_FOLDER / video.filename
     if not path.exists():
         raise HTTPException(404)
@@ -164,7 +198,7 @@ async def download_video(video_id: int, db: AsyncSession = Depends(get_db),
     disposition = f"attachment; filename*=UTF-8''{quote(filename)}"
     return FileResponse(path, media_type="video/mp4",
                         headers={"Content-Disposition": disposition,
-                                 "Cache-Control": "public, max-age=86400"})
+                                 "Cache-Control": _media_cache_control(video, 86400)})
 
 
 @router.get("/proxy")

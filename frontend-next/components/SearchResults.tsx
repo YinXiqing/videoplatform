@@ -1,8 +1,17 @@
 "use client";
+import { Search, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import ContentLoadingOverlay from "@/components/ContentLoadingOverlay";
+import EmptyState from "@/components/EmptyState";
+import RequestErrorState from "@/components/RequestErrorState";
 import VideoCard from "@/components/VideoCard";
+import { VideoGridSkeleton } from "@/components/VideoSkeletons";
+import {
+	VIDEO_GRID_COLUMNS,
+	VIDEO_GRID_GAPS,
+} from "@/components/video-grid-layout";
 import api from "@/lib/api";
 import type { Video } from "@/types";
 
@@ -28,6 +37,7 @@ interface SearchResultsProps {
 	initialPages: number;
 	initialTags: string[];
 	query: string;
+	initialLoadError?: boolean;
 }
 
 function SearchResultsInner({
@@ -36,6 +46,7 @@ function SearchResultsInner({
 	initialPages,
 	initialTags,
 	query,
+	initialLoadError = false,
 }: SearchResultsProps) {
 	const [videos, setVideos] = useState<Video[]>(initialVideos);
 	const [total, setTotal] = useState(initialTotal);
@@ -46,9 +57,12 @@ function SearchResultsInner({
 	const sortBy = searchUrlParams.get("sort") || "newest";
 	// 标签筛选与 URL 同步（刷新/分享不丢失），SSR 已按 tag 过滤首屏数据
 	const activeTag = searchUrlParams.get("tag") || "";
+	const hasSearchConditions = Boolean(
+		query.trim() || activeTag || sortBy !== "newest",
+	);
 	const [page, setPage] = useState(1);
 	const [loading, setLoading] = useState(false);
-	const [loadError, setLoadError] = useState(false);
+	const [loadError, setLoadError] = useState(initialLoadError);
 	const firstRenderRef = useRef(true);
 	const lastQueryRef = useRef(query);
 
@@ -109,96 +123,142 @@ function SearchResultsInner({
 	};
 
 	const scrollTop = () => window.scrollTo({ top: 0 });
+	const clearSearchConditions = () => router.push("/search");
+	const searchErrorState = (
+		<RequestErrorState
+			title="搜索失败"
+			description="请检查网络连接后重试。"
+			onRetry={() => search(page, sortBy, activeTag)}
+		/>
+	);
 
 	return (
-		<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
-			<div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-				{/* 排序 + 标签筛选 */}
-				<div className="flex flex-wrap items-center gap-2 mb-6">
-					{SORTS.map((s) => (
-						<button
-							key={s.key}
-							type="button"
-							onClick={() => setSort(s.key)}
-							className={`px-3 py-1 rounded-full text-sm transition-colors ${
-								sortBy === s.key
-									? "bg-primary-600 text-white"
-									: "bg-white dark:bg-[#1f1f1f] text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-[#2a2a2a]"
-							}`}
+		<div className="min-h-screen bg-gray-50 py-6 dark:bg-[#0f0f0f] sm:py-8">
+			<div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 2xl:max-w-[96rem]">
+				<div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+					<div className="min-w-0">
+						<h1 className="break-words text-2xl font-bold text-gray-900 dark:text-gray-100 sm:text-3xl">
+							{query.trim() ? (
+								<>
+									搜索「
+									<span className="text-primary-600 dark:text-primary-400">
+										{query}
+									</span>
+									」
+								</>
+							) : (
+								"全部视频"
+							)}
+						</h1>
+						<p
+							aria-live="polite"
+							className="mt-1.5 text-sm text-gray-500 dark:text-gray-400"
 						>
-							{s.label}
+							共{" "}
+							<strong className="font-semibold text-gray-900 dark:text-gray-100">
+								{total}
+							</strong>{" "}
+							个结果
+							{activeTag && <span className="ml-2">· 标签「{activeTag}」</span>}
+						</p>
+					</div>
+					{hasSearchConditions && (
+						<button
+							type="button"
+							onClick={clearSearchConditions}
+							className="inline-flex min-h-10 shrink-0 items-center gap-1.5 self-start rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 dark:border-gray-700 dark:bg-[#1f1f1f] dark:text-gray-300 dark:hover:bg-[#2a2a2a] sm:self-auto"
+						>
+							<X className="h-4 w-4" aria-hidden="true" />
+							清除搜索条件
 						</button>
-					))}
-					<span className="text-sm text-gray-400 dark:text-gray-500 ml-2">
-						「{query}」共 {total} 个结果
-					</span>
+					)}
 				</div>
-				{allTags.length > 0 && (
-					<div className="flex flex-wrap items-center gap-2 mb-4">
-						{allTags.map((tag) => (
+
+				<section
+					aria-label="搜索筛选条件"
+					className="mb-5 flex flex-col gap-3 rounded-xl border border-gray-200 bg-white p-3 shadow-sm dark:border-gray-800 dark:bg-[#1f1f1f] sm:p-4 md:sticky md:top-14 md:z-20 md:shadow-md lg:flex-row lg:items-center lg:justify-between"
+				>
+					<fieldset
+						aria-label="排序方式"
+						className="m-0 flex shrink-0 items-center gap-2 border-0 p-0"
+					>
+						<span className="mr-1 text-sm text-gray-500 dark:text-gray-400">
+							排序
+						</span>
+						{SORTS.map((s) => (
 							<button
-								key={tag}
+								key={s.key}
 								type="button"
-								onClick={() => {
-									const params = new URLSearchParams(
-										searchUrlParams.toString(),
-									);
-									if (activeTag === tag) params.delete("tag");
-									else params.set("tag", tag);
-									router.push(`?${params.toString()}`);
-								}}
-								className={`px-2.5 py-0.5 rounded-full text-xs transition-colors ${
-									activeTag === tag
-										? "bg-primary-100 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300"
-										: "bg-gray-100 dark:bg-[#2a2a2a] text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-[#333]"
+								aria-pressed={sortBy === s.key}
+								onClick={() => setSort(s.key)}
+								disabled={loading}
+								className={`inline-flex min-h-9 items-center rounded-full px-3 text-sm transition-colors disabled:cursor-wait disabled:opacity-60 ${
+									sortBy === s.key
+										? "bg-primary-600 text-white"
+										: "bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-[#2a2a2a] dark:text-gray-400 dark:hover:bg-[#333]"
 								}`}
 							>
-								{tag}
+								{s.label}
 							</button>
 						))}
-					</div>
-				)}
-
-				{loading ? (
-					<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-						{[...Array(8)].map((_, i) => (
-							<div
-								key={i}
-								className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm overflow-hidden animate-pulse"
-							>
-								<div className="aspect-video bg-gray-200 dark:bg-[#333]" />
-								<div className="p-4">
-									<div className="h-4 bg-gray-200 dark:bg-[#333] rounded w-3/4 mb-2" />
-									<div className="h-3 bg-gray-200 dark:bg-[#333] rounded w-1/2" />
-								</div>
-							</div>
-						))}
-					</div>
-				) : loadError ? (
-					<div className="text-center py-16">
-						<h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">
-							搜索失败
-						</h3>
-						<button
-							onClick={() => search(page, sortBy, activeTag)}
-							className="bg-primary-600 text-white px-6 py-2 rounded-lg hover:bg-primary-700"
+					</fieldset>
+					{allTags.length > 0 && (
+						<fieldset
+							aria-label="按标签筛选"
+							className="m-0 flex min-w-0 flex-col gap-2 border-0 p-0 sm:flex-row sm:items-center lg:flex-1 lg:justify-end"
 						>
-							重试
-						</button>
-					</div>
+							<span className="shrink-0 text-sm text-gray-500 dark:text-gray-400">
+								标签
+							</span>
+							<div className="flex min-w-0 items-center gap-2 overflow-x-auto py-1 sm:flex-1 lg:max-w-full">
+								{allTags.map((tag) => (
+									<button
+										key={tag}
+										type="button"
+										aria-pressed={activeTag === tag}
+										disabled={loading}
+										onClick={() => {
+											const params = new URLSearchParams(
+												searchUrlParams.toString(),
+											);
+											if (activeTag === tag) params.delete("tag");
+											else params.set("tag", tag);
+											router.push(`?${params.toString()}`);
+										}}
+										className={`inline-flex min-h-9 shrink-0 items-center rounded-full px-3 text-xs transition-colors disabled:cursor-wait disabled:opacity-60 ${
+											activeTag === tag
+												? "bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300"
+												: "bg-gray-100 text-gray-500 hover:bg-gray-200 dark:bg-[#2a2a2a] dark:text-gray-400 dark:hover:bg-[#333]"
+										}`}
+									>
+										{tag}
+									</button>
+								))}
+							</div>
+						</fieldset>
+					)}
+				</section>
+
+				{loading && videos.length === 0 ? (
+					<VideoGridSkeleton columns="adaptive" />
+				) : loadError && videos.length === 0 ? (
+					searchErrorState
 				) : videos.length > 0 ? (
 					<>
-						<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-							{videos.map((v, i) => (
-								<VideoCard
-									key={v.id}
-									video={v}
-									formatViews={fmt}
-									formatDuration={dur}
-									priority={i < 4}
-								/>
-							))}
-						</div>
+						<ContentLoadingOverlay active={loading} label="正在更新搜索结果">
+							<div className={`grid ${VIDEO_GRID_COLUMNS} ${VIDEO_GRID_GAPS}`}>
+								{videos.map((v, i) => (
+									<VideoCard
+										key={v.id}
+										video={v}
+										formatViews={fmt}
+										formatDuration={dur}
+										priority={i < 4}
+									/>
+								))}
+							</div>
+						</ContentLoadingOverlay>
+						{loadError && searchErrorState}
 						{totalPages > 1 && (
 							<div className="flex justify-center mt-8 items-center gap-1">
 								<button
@@ -206,7 +266,7 @@ function SearchResultsInner({
 										setPage((p) => Math.max(1, p - 1));
 										scrollTop();
 									}}
-									disabled={page === 1}
+									disabled={loading || page === 1}
 									className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-50 hover:bg-gray-50 dark:hover:bg-gray-800 text-sm"
 								>
 									上一页
@@ -242,6 +302,7 @@ function SearchResultsInner({
 													setPage(p);
 													scrollTop();
 												}}
+												disabled={loading}
 												className={`w-10 h-10 rounded-lg text-sm ${page === p ? "bg-primary-600 text-white" : "border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-800"}`}
 											>
 												{p}
@@ -254,7 +315,7 @@ function SearchResultsInner({
 										setPage((p) => Math.min(totalPages, p + 1));
 										scrollTop();
 									}}
-									disabled={page === totalPages}
+									disabled={loading || page === totalPages}
 									className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg disabled:opacity-50 hover:bg-gray-50 dark:hover:bg-gray-800 text-sm"
 								>
 									下一页
@@ -263,17 +324,39 @@ function SearchResultsInner({
 						)}
 					</>
 				) : (
-					<div className="text-center py-16">
-						<h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">
-							未找到与「{query}」相关的视频
-						</h3>
+					<EmptyState
+						icon={Search}
+						title={
+							query.trim()
+								? `没有找到与「${query}」相关的视频`
+								: activeTag
+									? `没有找到标签「${activeTag}」下的视频`
+									: "暂时没有视频"
+						}
+						description={
+							query.trim()
+								? "试试更短的关键词，或清除条件查看全部视频。"
+								: hasSearchConditions
+									? "可以清除筛选条件，或稍后再来看看。"
+									: "稍后再来看看，或去首页发现视频。"
+						}
+					>
+						{hasSearchConditions && (
+							<button
+								type="button"
+								onClick={clearSearchConditions}
+								className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+							>
+								清除全部条件
+							</button>
+						)}
 						<Link
 							href="/"
-							className="bg-primary-600 text-white px-6 py-2 rounded-lg hover:bg-primary-700"
+							className="inline-flex min-h-10 items-center rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-[#2a2a2a]"
 						>
 							返回首页
 						</Link>
-					</div>
+					</EmptyState>
 				)}
 			</div>
 		</div>

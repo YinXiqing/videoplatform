@@ -1,6 +1,7 @@
 """视频上传"""
 
 import uuid, asyncio, hashlib
+from functools import wraps
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,11 +14,59 @@ from app.routes.video.helpers import (
     _ext, _check_video_magic, _check_image_magic,
     _probe_media, _extract_cover, _upload_cache,
 )
+from app.storage import (
+    StorageQuotaExceeded,
+    release_storage_reservation,
+    reserve_storage,
+)
 
 router = APIRouter(tags=["video"])
+MAX_COVER_SIZE = settings.MAX_COVER_SIZE
+
+
+def _reserve_upload_storage(endpoint):
+    @wraps(endpoint)
+    async def wrapped(*args, **kwargs):
+        video = kwargs.get("video")
+        video_size = getattr(video, "size", None)
+        video_reservation = (
+            min(video_size, settings.MAX_UPLOAD_SIZE)
+            if isinstance(video_size, int) and video_size >= 0
+            else settings.MAX_UPLOAD_SIZE
+        )
+        try:
+            token = await asyncio.to_thread(
+                reserve_storage,
+                video_reservation + settings.MAX_COVER_SIZE,
+            )
+        except StorageQuotaExceeded as e:
+            raise HTTPException(507, str(e)) from e
+        try:
+            return await endpoint(*args, **kwargs)
+        finally:
+            try:
+                await asyncio.to_thread(release_storage_reservation, token)
+            except Exception as e:
+                logger.warning(
+                    "upload_storage_reservation_release_failed",
+                    reservation=token,
+                    error=str(e),
+                )
+
+    return wrapped
+
+
+async def _read_cover_content(cover: UploadFile) -> bytes:
+    content = await cover.read(MAX_COVER_SIZE + 1)
+    if len(content) > MAX_COVER_SIZE:
+        raise HTTPException(413, "封面图片太大")
+    if not content or not _check_image_magic(content):
+        raise HTTPException(400, "无效的封面图片内容")
+    return content
 
 
 @router.post("/upload", status_code=201)
+@_reserve_upload_storage
 async def upload_video(
     title: str = Form(..., max_length=255), description: str = Form("", max_length=5000),
     tags: str = Form(""), category: str = Form(""),
@@ -62,13 +111,12 @@ async def upload_video(
         video_path.unlink()
         raise HTTPException(400, "无效的视频文件")
 
-    # 防重复提交（5 分钟 TTL，自动淘汰）
+    # 已成功或正在保存的相同文件，拒绝重复提交。
     content_hash = hashlib.md5(bytes(hash_bytes)).hexdigest()
     dedup_key = (user.id, content_hash)
     if dedup_key in _upload_cache:
         video_path.unlink()
         raise HTTPException(429, "请勿重复提交，5 分钟内已上传相同文件")
-    _upload_cache[dedup_key] = True
 
     # 感知哈希去重：与站内视频比对，拦截重复内容与已下架内容（提取失败则跳过，不阻断上传）
     try:
@@ -102,13 +150,11 @@ async def upload_video(
         if _ext(cover.filename) not in settings.ALLOWED_IMAGE_EXTENSIONS:
             video_path.unlink()
             raise HTTPException(400, "无效的封面图片格式")
-        cover_content = await cover.read()
-        if not cover_content or not _check_image_magic(cover_content):
+        try:
+            cover_content = await _read_cover_content(cover)
+        except HTTPException:
             video_path.unlink()
-            raise HTTPException(400, "无效的封面图片内容")
-        if len(cover_content) > 10 * 1024 * 1024:
-            video_path.unlink()
-            raise HTTPException(413, "封面图片太大")
+            raise
 
     cover_filename = None
     if cover_content:
@@ -121,6 +167,16 @@ async def upload_video(
         if cover_ok:
             cover_filename = auto_cover
 
+    if dedup_key in _upload_cache:
+        for name in (filename, cover_filename):
+            if name:
+                path = settings.UPLOAD_FOLDER / name
+                if path.exists():
+                    path.unlink()
+        raise HTTPException(429, "请勿重复提交，5 分钟内已上传相同文件")
+    reservation = object()
+    _upload_cache[dedup_key] = reservation
+    upload_persisted = False
     try:
         record = Video(title=title.strip(), description=description.strip(), tags=tags.strip(),
                        filename=filename, cover_image=cover_filename, file_size=total,
@@ -135,13 +191,17 @@ async def upload_video(
                 db.add(VideoFingerprint(video_id=record.id, position=pos,
                                         phash=f"{h:016x}"))
         await db.commit()
+        upload_persisted = True
         await db.refresh(record)
     except Exception:
-        for f in [filename, cover_filename]:
-            if f:
-                p = settings.UPLOAD_FOLDER / f
-                if p.exists():
-                    p.unlink()
+        if not upload_persisted and _upload_cache.get(dedup_key) is reservation:
+            _upload_cache.pop(dedup_key, None)
+        if not upload_persisted:
+            for name in (filename, cover_filename):
+                if name:
+                    path = settings.UPLOAD_FOLDER / name
+                    if path.exists():
+                        path.unlink()
         raise HTTPException(500, "上传失败，请重试")
 
     from app.task_queue import enqueue

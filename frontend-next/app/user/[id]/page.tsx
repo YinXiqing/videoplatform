@@ -4,8 +4,11 @@ import Image from "next/image";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import EmptyState from "@/components/EmptyState";
+import RequestErrorState from "@/components/RequestErrorState";
 import Toast from "@/components/Toast";
 import VideoCard from "@/components/VideoCard";
+import { VideoGridSkeleton } from "@/components/VideoSkeletons";
 import { useAuth } from "@/contexts/AuthContext";
 import api from "@/lib/api";
 import type { Video } from "@/types";
@@ -37,6 +40,20 @@ const dur = (s: number | null) =>
 
 const tabs = ["video", "following", "favorite"] as const;
 type Tab = (typeof tabs)[number];
+
+const getHttpStatus = (error: unknown): number | undefined => {
+	if (typeof error !== "object" || error === null || !("response" in error))
+		return undefined;
+	const response = error.response;
+	if (
+		typeof response !== "object" ||
+		response === null ||
+		!("status" in response)
+	)
+		return undefined;
+	return typeof response.status === "number" ? response.status : undefined;
+};
+
 const tabLabels: Record<Tab, string> = {
 	video: "作品",
 	following: "关注",
@@ -60,6 +77,12 @@ export default function UserPage() {
 		{ created_at: string; video: Video }[]
 	>([]);
 	const [loading, setLoading] = useState(true);
+	const [profileNotFound, setProfileNotFound] = useState(false);
+	const [tabLoadErrors, setTabLoadErrors] = useState<Record<Tab, boolean>>({
+		video: false,
+		following: false,
+		favorite: false,
+	});
 	const [tab, setTab] = useState<Tab>("video");
 	const [editingBio, setEditingBio] = useState(false);
 	const [bioText, setBioText] = useState("");
@@ -77,28 +100,48 @@ export default function UserPage() {
 		try {
 			const res = await api.get(`/user/${userId}`);
 			setProfile(res.data);
-		} catch {}
+			setProfileNotFound(false);
+		} catch (error) {
+			if (getHttpStatus(error) === 404) {
+				setProfileNotFound(true);
+			} else {
+				setProfileNotFound(false);
+				console.error("Failed to load user profile:", error);
+			}
+		}
 	}, [userId]);
 
 	const fetchVideos = useCallback(async () => {
 		try {
 			const res = await api.get(`/user/${userId}/videos`);
 			setVideos(res.data.videos);
-		} catch {}
+			setTabLoadErrors((prev) => ({ ...prev, video: false }));
+		} catch (error) {
+			console.error("Failed to load user videos:", error);
+			setTabLoadErrors((prev) => ({ ...prev, video: true }));
+		}
 	}, [userId]);
 
 	const fetchFollowing = useCallback(async () => {
 		try {
 			const res = await api.get(`/user/${userId}/following`);
 			setFollowing(res.data.users);
-		} catch {}
+			setTabLoadErrors((prev) => ({ ...prev, following: false }));
+		} catch (error) {
+			console.error("Failed to load following list:", error);
+			setTabLoadErrors((prev) => ({ ...prev, following: true }));
+		}
 	}, [userId]);
 
 	const fetchFavorites = useCallback(async () => {
 		try {
 			const res = await api.get(`/user/${userId}/favorites`);
 			setFavorites(res.data.favorites);
-		} catch {}
+			setTabLoadErrors((prev) => ({ ...prev, favorite: false }));
+		} catch (error) {
+			console.error("Failed to load user favorites:", error);
+			setTabLoadErrors((prev) => ({ ...prev, favorite: true }));
+		}
 	}, [userId]);
 
 	useEffect(() => {
@@ -167,8 +210,8 @@ export default function UserPage() {
 	if (loading) {
 		return (
 			<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
-				<div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 animate-pulse">
-					<div className="bg-white dark:bg-[#1f1f1f] rounded-2xl p-8 mb-6 flex items-center gap-6">
+				<div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+					<div className="bg-white dark:bg-[#1f1f1f] rounded-2xl p-8 mb-6 flex items-center gap-6 animate-pulse">
 						<div className="w-24 h-24 bg-gray-200 dark:bg-[#333] rounded-full" />
 						<div className="space-y-3 flex-1">
 							<div className="h-6 bg-gray-200 dark:bg-[#333] rounded w-32" />
@@ -176,21 +219,26 @@ export default function UserPage() {
 							<div className="h-4 bg-gray-200 dark:bg-[#333] rounded w-64" />
 						</div>
 					</div>
-					<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-						{[...Array(6)].map((_, i) => (
-							<div
-								key={i}
-								className="aspect-video bg-gray-200 dark:bg-[#333] rounded-xl"
-							/>
-						))}
-					</div>
+					<VideoGridSkeleton count={6} columns="three" />
 				</div>
 			</div>
 		);
 	}
 
 	if (!profile)
-		return <div className="text-center py-16 text-gray-400">用户不存在</div>;
+		return profileNotFound ? (
+			<div className="text-center py-16 text-gray-400">用户不存在</div>
+		) : (
+			<RequestErrorState
+				title="用户资料加载失败"
+				description="请检查网络连接后重试。"
+				onRetry={async () => {
+					setLoading(true);
+					await fetchProfile();
+					setLoading(false);
+				}}
+			/>
+		);
 
 	const isSelf = currentUser?.id === userId;
 	const avatarUrl = profile.user.avatar
@@ -340,10 +388,38 @@ export default function UserPage() {
 
 				{/* Tab 内容 */}
 				{tab === "video" &&
-					(videos.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
-							暂无作品
-						</p>
+					(tabLoadErrors.video ? (
+						<RequestErrorState
+							title="作品加载失败"
+							description="请检查网络连接后重试。"
+							onRetry={fetchVideos}
+						/>
+					) : videos.length === 0 ? (
+						<EmptyState
+							icon={VideoIcon}
+							title={isSelf ? "还没有发布作品" : "该用户还没有发布作品"}
+							description={
+								isSelf
+									? "上传视频后，作品会展示在这里。"
+									: "这个创作者发布视频后，会展示在这里。"
+							}
+						>
+							{isSelf ? (
+								<Link
+									href="/upload"
+									className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+								>
+									上传视频
+								</Link>
+							) : (
+								<Link
+									href="/"
+									className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+								>
+									去发现视频
+								</Link>
+							)}
+						</EmptyState>
 					) : (
 						<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
 							{videos.map((v, i) => (
@@ -359,10 +435,25 @@ export default function UserPage() {
 					))}
 
 				{tab === "following" &&
-					(following.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
-							还没有关注任何作者
-						</p>
+					(tabLoadErrors.following ? (
+						<RequestErrorState
+							title="关注列表加载失败"
+							description="请检查网络连接后重试。"
+							onRetry={fetchFollowing}
+						/>
+					) : following.length === 0 ? (
+						<EmptyState
+							icon={Users}
+							title="还没有关注任何作者"
+							description="关注喜欢的创作者后，可以在这里快速访问他们的主页。"
+						>
+							<Link
+								href="/"
+								className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+							>
+								去发现视频
+							</Link>
+						</EmptyState>
 					) : (
 						<div className="space-y-2">
 							{following.map((u) => (
@@ -395,10 +486,25 @@ export default function UserPage() {
 					))}
 
 				{tab === "favorite" &&
-					(favorites.length === 0 ? (
-						<p className="text-center py-16 text-gray-400 dark:text-gray-500">
-							还没有收藏视频
-						</p>
+					(tabLoadErrors.favorite ? (
+						<RequestErrorState
+							title="收藏列表加载失败"
+							description="请检查网络连接后重试。"
+							onRetry={fetchFavorites}
+						/>
+					) : favorites.length === 0 ? (
+						<EmptyState
+							icon={Heart}
+							title="还没有收藏视频"
+							description="收藏喜欢的视频后，可以在这里继续观看。"
+						>
+							<Link
+								href="/"
+								className="inline-flex min-h-10 items-center rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
+							>
+								去发现视频
+							</Link>
+						</EmptyState>
 					) : (
 						<div className="space-y-3">
 							{favorites.map(({ video }) => (

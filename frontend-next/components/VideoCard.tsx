@@ -193,7 +193,7 @@ function VideoCard({
 							alt={video.title}
 							fill
 							className={`relative z-10 object-cover ${isHovered && videoLoaded ? "opacity-0" : "opacity-100"}`}
-							sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw"
+							sizes="(max-width: 640px) calc(100vw - 2rem), (max-width: 768px) 50vw, (max-width: 1100px) 33vw, (max-width: 1280px) 25vw, (max-width: 1536px) 20vw, 17vw"
 							onError={() => setImgError(true)}
 							priority={priority}
 							loading={priority ? "eager" : "lazy"}
@@ -220,13 +220,22 @@ function VideoCard({
 					)}
 				</div>
 			</Link>
-			<div className="px-3 pt-2.5 pb-3">
-				<h3 className="font-semibold text-gray-900 dark:text-gray-100 mb-1 line-clamp-2 group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors text-sm leading-snug min-h-[2.5rem]">
+			<div className="px-3 py-2">
+				<h3 className="mb-1 min-h-[2.25rem] text-sm font-semibold leading-snug text-gray-900 transition-colors group-hover:text-primary-600 dark:text-gray-100 dark:group-hover:text-primary-400 line-clamp-2">
 					<Link href={`/video/${video.id}`}>{video.title}</Link>
 				</h3>
-				<p className="text-xs text-gray-400 dark:text-gray-500 truncate">
-					{video.author} · {formatViews?.(video.view_count) ?? video.view_count}{" "}
-					次观看 · {video.created_at.slice(0, 10)}
+				<p className="flex min-w-0 items-center gap-1 text-xs text-gray-400 dark:text-gray-500">
+					<span className="min-w-0 truncate" title={video.author ?? undefined}>
+						{video.author}
+					</span>
+					<span aria-hidden="true">·</span>
+					<span className="shrink-0">
+						{formatViews?.(video.view_count) ?? video.view_count} 次观看
+					</span>
+					<span aria-hidden="true">·</span>
+					<time className="shrink-0" dateTime={video.created_at}>
+						{video.created_at.slice(0, 10)}
+					</time>
 				</p>
 			</div>
 		</div>

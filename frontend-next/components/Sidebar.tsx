@@ -1,6 +1,7 @@
 "use client";
 import { useQuery } from "@tanstack/react-query";
 import {
+	ArrowRight,
 	ChevronDown,
 	Flag,
 	Heart,
@@ -26,6 +27,24 @@ export default function Sidebar() {
 	const { open } = useSidebar();
 	const [meOpen, setMeOpen] = useState(true);
 	const [hasNew, setHasNew] = useState(false);
+
+	const { data: categories = [] } = useQuery({
+		queryKey: ["categories"],
+		queryFn: async () => {
+			const response = await api.get("/video/categories");
+			return response.data.categories as {
+				id: number;
+				name: string;
+				slug: string;
+				video_count: number;
+			}[];
+		},
+		enabled: !authPage,
+		staleTime: 5 * 60 * 1000,
+	});
+	const popularCategories = categories
+		.filter((category) => category.video_count > 0)
+		.slice(0, 5);
 
 	// 订阅列表：react-query 缓存（key 带 user.id 防止串用户），5 分钟内复用
 	const { data: subscriptions = [] } = useQuery({
@@ -76,11 +95,19 @@ export default function Sidebar() {
 		icon: React.ReactNode,
 		label: string,
 		badge = false,
+		count?: number,
 	) => {
 		return (
 			<Link
+				key={href}
 				href={href}
-				title={open ? undefined : label}
+				title={
+					open
+						? undefined
+						: count === undefined
+							? label
+							: `${label}，${count.toLocaleString("zh-CN")} 个视频`
+				}
 				className={`flex items-center gap-3 rounded-lg text-sm transition-colors px-0 py-2 ${
 					isActive(href)
 						? "bg-primary-50 dark:bg-primary-900/20 text-primary-600 dark:text-primary-400 font-medium"
@@ -97,6 +124,14 @@ export default function Sidebar() {
 					</span>
 				</span>
 				<span className={`${labelCls} flex-1`}>{label}</span>
+				{count !== undefined && open && (
+					<span className="shrink-0 pr-3 text-xs tabular-nums text-gray-400 dark:text-gray-500">
+						{new Intl.NumberFormat("zh-CN", {
+							notation: "compact",
+							maximumFractionDigits: 1,
+						}).format(count)}
+					</span>
+				)}
 			</Link>
 		);
 	};
@@ -121,8 +156,53 @@ export default function Sidebar() {
 						hasNew,
 					)}
 
-				{/* 分类不逐一列出：统一入口到 /categories 索引页 */}
 				{navItem("/categories", <LayoutGrid className="w-5 h-5" />, "分类")}
+
+				{popularCategories.length > 0 && (
+					<>
+						<div
+							aria-hidden={!open}
+							inert={!open}
+							className={`${sectionCls} px-1`}
+						>
+							<div className="flex items-center justify-between px-3 pb-1 pt-3">
+								<p className="text-xs font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500">
+									热门分类
+								</p>
+								<Link
+									href="/categories"
+									className="flex items-center gap-1 text-xs text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400"
+								>
+									全部
+									<ArrowRight className="h-3 w-3" aria-hidden="true" />
+								</Link>
+							</div>
+							{popularCategories.map((category) =>
+								navItem(
+									`/category/${category.slug}`,
+									<span className="flex h-5 w-5 items-center justify-center rounded bg-primary-50 text-xs font-semibold text-primary-600 dark:bg-primary-900/30 dark:text-primary-400">
+										{category.name.charAt(0)}
+									</span>,
+									category.name,
+									false,
+									category.video_count,
+								),
+							)}
+						</div>
+						{!open &&
+							popularCategories.map((category) =>
+								navItem(
+									`/category/${category.slug}`,
+									<span className="flex h-5 w-5 items-center justify-center rounded bg-primary-50 text-xs font-semibold text-primary-600 dark:bg-primary-900/30 dark:text-primary-400">
+										{category.name.charAt(0)}
+									</span>,
+									category.name,
+									false,
+									category.video_count,
+								),
+							)}
+					</>
+				)}
 
 				{user && (
 					<div className={sectionCls}>

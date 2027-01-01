@@ -1,14 +1,20 @@
 from contextlib import asynccontextmanager
 import time, uuid
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from app.logger import logger, request_id_ctx
 from app.limiter import limiter
 from config import settings
+
+MAX_REQUEST_BODY_SIZE = 1 * 1024 * 1024
+MAX_UPLOAD_REQUEST_BODY_SIZE = (
+    settings.MAX_UPLOAD_SIZE + settings.MAX_COVER_SIZE + 1 * 1024 * 1024
+)
 
 async def _run_migrations():
     """自动数据库迁移：检测模型变更并同步到数据库（启动时自动执行）"""
@@ -74,14 +80,64 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         response.headers["X-Request-ID"] = rid
         return response
 
-class LimitBodySizeMiddleware(BaseHTTPMiddleware):
-    """非上传接口限制请求体 1MB"""
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path != "/api/video/upload":
-            content_length = request.headers.get("content-length")
-            if content_length and int(content_length) > 1 * 1024 * 1024:
-                return JSONResponse(status_code=413, content={"detail": "Request body too large"})
-        return await call_next(request)
+class LimitBodySizeMiddleware:
+    """Limit actual request bytes, with a separate cap for video uploads."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = (
+            MAX_UPLOAD_REQUEST_BODY_SIZE
+            if scope["path"] == "/api/video/upload"
+            else MAX_REQUEST_BODY_SIZE
+        )
+        content_length = next(
+            (
+                value
+                for name, value in scope["headers"]
+                if name.lower() == b"content-length"
+            ),
+            None,
+        )
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                await JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length"},
+                )(scope, receive, send)
+                return
+            if declared_length < 0:
+                await JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length"},
+                )(scope, receive, send)
+                return
+            if declared_length > limit:
+                await JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body too large"},
+                )(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise HTTPException(413, "Request body too large")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 class AccessLogMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
