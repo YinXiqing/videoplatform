@@ -276,27 +276,11 @@ class ScrapedVideoInfo(Base):
     pipeline_state: Mapped[str] = mapped_column(String(30), default="discovered", index=True)
     error_code: Mapped[str | None] = mapped_column(String(50))
     error_message: Mapped[str | None] = mapped_column(Text)
-    source_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("scrape_sources.id", ondelete="SET NULL"), nullable=True, index=True)
     canonical_url: Mapped[str | None] = mapped_column(Text, index=True)
 
     __table_args__ = (
         Index("ix_scraped_videos_download_queue", "download_status", "download_queued_at"),
     )
-
-
-class ScrapeSource(Base):
-    __tablename__ = "scrape_sources"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    url: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
-    adapter: Mapped[str] = mapped_column(String(30), nullable=False, default="ytdlp")
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
-    interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
-    cursor: Mapped[str | None] = mapped_column(Text)
-    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime)
-    last_error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class ScrapeArtifact(Base):

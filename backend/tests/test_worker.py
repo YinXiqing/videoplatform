@@ -19,18 +19,12 @@ async def test_arq_cron_wrappers_accept_context_and_call_jobs(monkeypatch):
         calls.append("recover")
         return 2
 
-    async def sync():
-        calls.append("sync")
-        return 3
-
     monkeypatch.setattr(worker, "_flush_view_counts", flush)
     monkeypatch.setattr(worker, "_recover_stale_background_jobs", recover)
-    monkeypatch.setattr(worker, "_sync_due_scrape_sources", sync)
 
     assert await worker.flush_view_counts({}) == 1
     assert await worker.recover_stale_background_jobs({}) == 2
-    assert await worker.sync_due_scrape_sources({}) == 3
-    assert calls == ["flush", "recover", "sync"]
+    assert calls == ["flush", "recover"]
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,6 @@ from app.tasks import download_scraped_video as _download_scraped_video
 from app.tasks import (
     SCRAPE_JOB_TIMEOUT_SECONDS,
     recover_stale_background_jobs as _recover_stale_background_jobs,
-    sync_due_scrape_sources as _sync_due_scrape_sources,
 )
 from app.counters import flush_view_counts as _flush_view_counts
 from config import settings
@@ -53,17 +52,12 @@ async def recover_stale_background_jobs(ctx):
     return await _recover_stale_background_jobs()
 
 
-async def sync_due_scrape_sources(ctx):
-    return await _sync_due_scrape_sources()
-
-
 class WorkerSettings:
     functions = [transcode_hls, download_scraped_video]
     # 播放计数从 Redis 刷回 PG（每 5 分钟），热榜小时桶留在 Redis
     cron_jobs = [
         cron(flush_view_counts, minute=set(range(0, 60, 5))),
         cron(recover_stale_background_jobs, minute=set(range(0, 60, 5))),
-        cron(sync_due_scrape_sources, minute=set(range(0, 60, 15))),
     ]
     redis_settings = RedisSettings.from_dsn(settings.REDIS_URL)
     # 转码/下载是重任务（ffmpeg/yt-dlp），控制并发避免打满 CPU
