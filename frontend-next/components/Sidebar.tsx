@@ -17,10 +17,12 @@ import { useEffect, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
 import api from "@/lib/api";
+import { isAuthPath } from "@/lib/navigation";
 
 export default function Sidebar() {
 	const { user, isAdmin } = useAuth();
 	const pathname = usePathname();
+	const authPage = isAuthPath(pathname);
 	const { open } = useSidebar();
 	const [meOpen, setMeOpen] = useState(true);
 	const [hasNew, setHasNew] = useState(false);
@@ -36,13 +38,13 @@ export default function Sidebar() {
 				avatar: string | null;
 			}[];
 		},
-		enabled: !!user,
+		enabled: !!user && !authPage,
 		staleTime: 5 * 60 * 1000,
 	});
 
 	// 订阅动态红点：查最新内容，进入页面后标记已读
 	useEffect(() => {
-		if (!user) {
+		if (authPage || !user) {
 			setHasNew(false);
 			return;
 		}
@@ -55,7 +57,7 @@ export default function Sidebar() {
 			.get("/follow/feed", { params: { per_page: 1 } })
 			.then((r) => setHasNew(!!r.data.has_new))
 			.catch(() => {});
-	}, [user, pathname]);
+	}, [authPage, user, pathname]);
 
 	const isActive = (href: string) =>
 		pathname === href || pathname.startsWith(`${href}/`);
@@ -75,10 +77,9 @@ export default function Sidebar() {
 		label: string,
 		badge = false,
 	) => {
-		const target = !user && href !== "/" ? "/login" : href;
 		return (
 			<Link
-				href={target}
+				href={href}
 				title={open ? undefined : label}
 				className={`flex items-center gap-3 rounded-lg text-sm transition-colors px-0 py-2 ${
 					isActive(href)
@@ -99,6 +100,8 @@ export default function Sidebar() {
 			</Link>
 		);
 	};
+
+	if (authPage) return null;
 
 	return (
 		<aside

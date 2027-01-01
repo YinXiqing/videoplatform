@@ -43,16 +43,20 @@ export default function ForgotPassword() {
 							/>
 						</svg>
 					</div>
-					<h2 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
+					<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
 						忘记密码
-					</h2>
+					</h1>
 					<p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
 						输入注册邮箱，我们将发送重置链接
 					</p>
 				</div>
 
 				{sent ? (
-					<div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center">
+					<div
+						className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"
+						role="status"
+						aria-live="polite"
+					>
 						<svg
 							className="w-12 h-12 text-green-500 mx-auto mb-3"
 							fill="none"
@@ -82,19 +86,31 @@ export default function ForgotPassword() {
 				) : (
 					<form onSubmit={handleSubmit} className="space-y-4">
 						{error && (
-							<div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm">
+							<div
+								id="forgot-password-error"
+								role="alert"
+								className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm"
+							>
 								{error}
 							</div>
 						)}
 						<div>
-							<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+							<label
+								htmlFor="forgot-password-email"
+								className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+							>
 								邮箱地址
 							</label>
 							<input
+								id="forgot-password-email"
 								type="email"
 								required
+								autoComplete="email"
 								value={email}
-								onChange={(e) => setEmail(e.target.value)}
+								onChange={(e) => {
+									setEmail(e.target.value);
+									setError("");
+								}}
 								className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100"
 								placeholder="请输入注册邮箱"
 							/>
@@ -102,6 +118,7 @@ export default function ForgotPassword() {
 						<button
 							type="submit"
 							disabled={loading}
+							aria-busy={loading}
 							className="w-full py-2.5 bg-primary-600 text-white text-sm font-medium rounded-md hover:bg-primary-700 disabled:opacity-50 transition-colors"
 						>
 							{loading ? "发送中..." : "发送重置链接"}

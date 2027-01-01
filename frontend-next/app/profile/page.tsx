@@ -3,6 +3,7 @@ import { useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import Toast from "@/components/Toast";
 import { useAuth } from "@/contexts/AuthContext";
+import { validatePassword } from "@/lib/password";
 
 export default function Profile() {
 	const { user, updateProfile } = useAuth();
@@ -31,7 +32,8 @@ export default function Profile() {
 		e.preventDefault();
 		if (newPassword !== confirmPassword)
 			return showToast("两次密码不一致", "error");
-		if (newPassword.length < 6) return showToast("密码至少6位", "error");
+		const passwordError = validatePassword(newPassword);
+		if (passwordError) return showToast(passwordError, "error");
 		setLoading(true);
 		const res = await updateProfile({ password: newPassword });
 		if (res.success) {
@@ -94,7 +96,7 @@ export default function Profile() {
 								type="password"
 								value={newPassword}
 								onChange={(e) => setNewPassword(e.target.value)}
-								placeholder="新密码（至少6位）"
+								placeholder="新密码（至少8位，包含字母和数字）"
 								required
 								className="w-full border border-gray-300 dark:border-gray-600 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 text-sm"
 							/>

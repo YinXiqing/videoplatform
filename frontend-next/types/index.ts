@@ -8,6 +8,13 @@ export interface User {
 	created_at: string;
 }
 
+export type TranscodeStatus =
+	| "not_required"
+	| "queued"
+	| "processing"
+	| "ready"
+	| "failed";
+
 export interface Video {
 	id: number;
 	title: string;
@@ -29,6 +36,8 @@ export interface Video {
 	page_url: string | null;
 	hls_ready: boolean;
 	transcode_progress: number;
+	transcode_status: TranscodeStatus;
+	transcode_error: string | null;
 	width?: number;
 	height?: number;
 	orientation?: "landscape" | "portrait" | null;
@@ -81,6 +90,9 @@ export interface ScrapedVideo {
 	duration: number;
 	download_status: "none" | "downloading" | "done" | "failed";
 	download_progress: number;
+	pipeline_state?: string;
+	error_code?: string | null;
+	error_message?: string | null;
 	local_filename: string | null;
 	is_m3u8: boolean;
 	video_id: number | null;

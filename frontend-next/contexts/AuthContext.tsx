@@ -1,4 +1,5 @@
 "use client";
+import axios from "axios";
 import {
 	createContext,
 	type ReactNode,
@@ -24,8 +25,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 		try {
 			const res = await api.get("/auth/profile");
 			setUser(res.data.user);
-		} catch {
+		} catch (error) {
 			setUser(null);
+			if (axios.isAxiosError(error) && error.response?.status === 401) return;
+			console.error("Failed to load the current user profile:", error);
 		}
 	};
 

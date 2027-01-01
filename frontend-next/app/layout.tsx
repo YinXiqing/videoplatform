@@ -1,6 +1,7 @@
 import "./globals.css";
 import { type ReactNode, Suspense } from "react";
 import AgeGate from "@/components/AgeGate";
+import MobileNavSpacer from "@/components/MobileNavSpacer";
 import Navbar from "@/components/Navbar";
 import Sidebar from "@/components/Sidebar";
 import TagBar from "@/components/TagBar";
@@ -71,7 +72,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 										<TagBar />
 									</Suspense>
 									<main className="flex-1">{children}</main>
-									<div id="mobile-nav-spacer" className="md:hidden h-16" />
+									<MobileNavSpacer />
 								</div>
 							</div>
 						</SidebarProvider>

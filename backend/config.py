@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = f"postgresql+asyncpg://videoplatform:videoplatform@localhost/videoplatform"
     REDIS_URL: str = "redis://localhost:6379/0"
+    ENVIRONMENT: str = "development"
 
     UPLOAD_FOLDER: Path = BASE_DIR / "uploads"
     MAX_UPLOAD_SIZE: int = 500 * 1024 * 1024  # 500MB

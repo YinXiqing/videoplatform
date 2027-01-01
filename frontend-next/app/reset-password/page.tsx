@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import api from "@/lib/api";
+import { validatePassword } from "@/lib/password";
 
 function ResetPasswordForm() {
 	const searchParams = useSearchParams();
@@ -31,7 +32,8 @@ function ResetPasswordForm() {
 	const handleSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
 		if (password !== confirm) return setError("两次密码不一致");
-		if (password.length < 6) return setError("密码至少 6 位");
+		const passwordError = validatePassword(password);
+		if (passwordError) return setError(passwordError);
 		setLoading(true);
 		setError("");
 		try {
@@ -48,7 +50,11 @@ function ResetPasswordForm() {
 
 	if (verifying)
 		return (
-			<div className="flex justify-center py-12">
+			<div
+				className="flex justify-center py-12"
+				role="status"
+				aria-label="正在验证重置链接"
+			>
 				<div className="w-8 h-8 border-4 border-primary-600 border-t-transparent rounded-full animate-spin" />
 			</div>
 		);
@@ -71,13 +77,17 @@ function ResetPasswordForm() {
 						/>
 					</svg>
 				</div>
-				<h2 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
+				<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
 					重置密码
-				</h2>
+				</h1>
 			</div>
 
 			{success ? (
-				<div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center">
+				<div
+					className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-xl p-6 text-center"
+					role="status"
+					aria-live="polite"
+				>
 					<p className="text-green-800 dark:text-green-300 font-medium">
 						密码重置成功！
 					</p>
@@ -86,7 +96,10 @@ function ResetPasswordForm() {
 					</p>
 				</div>
 			) : !valid ? (
-				<div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-xl p-6 text-center">
+				<div
+					className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-xl p-6 text-center"
+					role="alert"
+				>
 					<p className="text-red-700 dark:text-red-400 font-medium">
 						{error || "链接无效或已过期"}
 					</p>
@@ -100,32 +113,52 @@ function ResetPasswordForm() {
 			) : (
 				<form onSubmit={handleSubmit} className="space-y-4">
 					{error && (
-						<div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm">
+						<div
+							id="reset-password-error"
+							role="alert"
+							className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm"
+						>
 							{error}
 						</div>
 					)}
 					<div>
-						<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+						<label
+							htmlFor="reset-password-new"
+							className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+						>
 							新密码
 						</label>
 						<input
+							id="reset-password-new"
 							type="password"
 							required
+							autoComplete="new-password"
 							value={password}
-							onChange={(e) => setPassword(e.target.value)}
+							onChange={(e) => {
+								setPassword(e.target.value);
+								setError("");
+							}}
 							className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100"
-							placeholder="至少 6 位"
+							placeholder="至少 8 位，包含字母和数字"
 						/>
 					</div>
 					<div>
-						<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+						<label
+							htmlFor="reset-password-confirm"
+							className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+						>
 							确认新密码
 						</label>
 						<input
+							id="reset-password-confirm"
 							type="password"
 							required
+							autoComplete="new-password"
 							value={confirm}
-							onChange={(e) => setConfirm(e.target.value)}
+							onChange={(e) => {
+								setConfirm(e.target.value);
+								setError("");
+							}}
 							className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100"
 							placeholder="再次输入新密码"
 						/>
@@ -133,6 +166,7 @@ function ResetPasswordForm() {
 					<button
 						type="submit"
 						disabled={loading}
+						aria-busy={loading}
 						className="w-full py-2.5 bg-primary-600 text-white text-sm font-medium rounded-md hover:bg-primary-700 disabled:opacity-50 transition-colors"
 					>
 						{loading ? "重置中..." : "确认重置"}

@@ -3,7 +3,10 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { RequireAuth } from "@/components/AuthGuard";
 import api from "@/lib/api";
+import { isAllowedVideoFile } from "@/lib/upload";
 import type { Category } from "@/types";
+
+const MAX_VIDEO_SIZE = 500 * 1024 * 1024;
 
 export default function Upload() {
 	const router = useRouter();
@@ -17,8 +20,12 @@ export default function Upload() {
 	const [coverPreview, setCoverPreview] = useState<string | null>(null);
 	const [uploading, setUploading] = useState(false);
 	const [progress, setProgress] = useState(0);
+	const [uploadPhase, setUploadPhase] = useState<"uploading" | "processing">(
+		"uploading",
+	);
 	const [error, setError] = useState("");
 	const [success, setSuccess] = useState(false);
+	const [successMessage, setSuccessMessage] = useState("");
 
 	// 上传中离开页面时提醒，避免静默丢失上传
 	useEffect(() => {
@@ -31,31 +38,42 @@ export default function Upload() {
 	}, [uploading]);
 
 	useEffect(() => {
+		return () => {
+			if (coverPreview) URL.revokeObjectURL(coverPreview);
+		};
+	}, [coverPreview]);
+
+	useEffect(() => {
 		api
 			.get("/video/categories")
 			.then((r) => setCategories(r.data.categories || []))
 			.catch(() => {});
 	}, []);
 
-	const handleVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
-		const f = e.target.files?.[0];
-		if (!f) return;
-		if (!f.type.startsWith("video/")) return setError("请上传视频文件");
-		if (f.size > 500 * 1024 * 1024)
-			return setError("视频文件大小不能超过500MB");
+	const selectVideo = (f: File) => {
+		if (!isAllowedVideoFile(f)) {
+			setVideoFile(null);
+			if (fileRef.current) fileRef.current.value = "";
+			return setError("仅支持 MP4、AVI、MKV、MOV、WMV、FLV 格式");
+		}
+		if (f.size > MAX_VIDEO_SIZE) {
+			setVideoFile(null);
+			if (fileRef.current) fileRef.current.value = "";
+			return setError("视频文件大小不能超过 500MB");
+		}
 		setVideoFile(f);
 		setError("");
+	};
+
+	const handleVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
+		const f = e.target.files?.[0];
+		if (f) selectVideo(f);
 	};
 
 	const handleDrop = (e: React.DragEvent) => {
 		e.preventDefault();
 		const f = e.dataTransfer.files?.[0];
-		if (!f) return;
-		if (!f.type.startsWith("video/")) return setError("请上传视频文件");
-		if (f.size > 500 * 1024 * 1024)
-			return setError("视频文件大小不能超过500MB");
-		setVideoFile(f);
-		setError("");
+		if (f) selectVideo(f);
 	};
 
 	const handleCover = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -74,6 +92,7 @@ export default function Upload() {
 		if (!form.title.trim()) return setError("请输入视频标题");
 		setUploading(true);
 		setProgress(0);
+		setUploadPhase("uploading");
 		setError("");
 		const data = new FormData();
 		data.append("video", videoFile);
@@ -83,13 +102,23 @@ export default function Upload() {
 		if (category) data.append("category", category);
 		if (coverFile) data.append("cover", coverFile);
 		try {
-			await api.post("/video/upload", data, {
+			const res = await api.post("/video/upload", data, {
 				headers: { "Content-Type": "multipart/form-data" },
 				onUploadProgress: (e) => {
-					const pct = Math.round((e.loaded * 100) / (e.total ?? 1));
-					setProgress(Math.min(pct, 95));
+					const isComplete = e.total !== undefined && e.loaded >= e.total;
+					setProgress(
+						isComplete
+							? 100
+							: Math.min(Math.round((e.loaded * 100) / (e.total ?? 1)), 99),
+					);
+					if (isComplete) setUploadPhase("processing");
 				},
 			});
+			setSuccessMessage(
+				res.data.video?.transcode_status === "failed"
+					? "视频已收到，但转码任务未能启动。请前往“我的视频”重新提交转码。"
+					: "视频已上传，正在排队转码并等待管理员审核。",
+			);
 			setProgress(100);
 			setSuccess(true);
 		} catch (err: any) {
@@ -123,7 +152,7 @@ export default function Upload() {
 							上传成功！
 						</h2>
 						<p className="text-gray-600 dark:text-gray-400 mb-6">
-							您的视频已上传，正在等待管理员审核。
+							{successMessage}
 						</p>
 						<button
 							onClick={() => router.push("/my-videos")}
@@ -164,11 +193,11 @@ export default function Upload() {
 										视频文件 <span className="text-red-500">*</span>
 									</label>
 									{!videoFile ? (
-										<div
-											onClick={() => fileRef.current?.click()}
+										<label
+											htmlFor="video-file"
 											onDrop={handleDrop}
 											onDragOver={(e) => e.preventDefault()}
-											className="border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-8 text-center cursor-pointer hover:border-primary-500 hover:bg-primary-50 dark:hover:bg-primary-900/10 transition-colors"
+											className="block border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-8 text-center cursor-pointer hover:border-primary-500 hover:bg-primary-50 dark:hover:bg-primary-900/10 transition-colors"
 										>
 											<svg
 												className="w-12 h-12 text-gray-400 dark:text-gray-500 mx-auto mb-4"
@@ -187,9 +216,9 @@ export default function Upload() {
 												拖拽视频到此处，或点击选择
 											</p>
 											<p className="text-sm text-gray-400 dark:text-gray-500">
-												支持 MP4, AVI, MKV, MOV, WMV，最大 500MB
+												支持 MP4、AVI、MKV、MOV、WMV、FLV，最大 500MB
 											</p>
-										</div>
+										</label>
 									) : (
 										<div className="border rounded-lg p-4 flex items-center space-x-4">
 											<div className="flex-1 min-w-0">
@@ -226,10 +255,11 @@ export default function Upload() {
 									)}
 									<input
 										ref={fileRef}
+										id="video-file"
 										type="file"
-										accept="video/*"
+										accept=".mp4,.avi,.mkv,.mov,.wmv,.flv"
 										onChange={handleVideo}
-										className="hidden"
+										className="sr-only"
 									/>
 								</div>
 								<div>
@@ -240,14 +270,14 @@ export default function Upload() {
 										</span>
 									</label>
 									{!coverFile ? (
-										<div
-											onClick={() => coverRef.current?.click()}
-											className="border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-6 text-center cursor-pointer hover:border-primary-500 hover:bg-primary-50 transition-colors"
+										<label
+											htmlFor="cover-file"
+											className="block border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-6 text-center cursor-pointer hover:border-primary-500 hover:bg-primary-50 transition-colors"
 										>
 											<p className="text-sm text-gray-600 dark:text-gray-400">
 												点击选择封面图片
 											</p>
-										</div>
+										</label>
 									) : (
 										<div className="border rounded-lg p-4 flex items-center space-x-4">
 											{coverPreview && (
@@ -289,10 +319,11 @@ export default function Upload() {
 									)}
 									<input
 										ref={coverRef}
+										id="cover-file"
 										type="file"
 										accept="image/*"
 										onChange={handleCover}
-										className="hidden"
+										className="sr-only"
 									/>
 								</div>
 							</div>
@@ -367,7 +398,11 @@ export default function Upload() {
 						{uploading && (
 							<div className="mt-6">
 								<div className="flex justify-between text-sm text-gray-600 dark:text-gray-400 mb-1">
-									<span>上传中...</span>
+									<span>
+										{uploadPhase === "uploading"
+											? "正在上传视频..."
+											: "上传完成，正在校验并创建任务..."}
+									</span>
 									<span>{progress}%</span>
 								</div>
 								<div className="w-full bg-gray-200 dark:bg-[#333] rounded-full h-2">

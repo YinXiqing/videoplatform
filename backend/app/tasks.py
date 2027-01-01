@@ -138,11 +138,26 @@ async def transcode_hls(video_id: int, src_path: str):
     async with AsyncSessionLocal() as db:
         video = await db.get(Video, video_id)
         if not video or video.status == "rejected":
+            if video:
+                video.transcode_status = "not_required"
+                video.transcode_progress = 0
+                video.transcode_error = None
+                await db.commit()
             logger.info("transcode_skipped_rejected", video_id=video_id)
             return
-
-    hls_dir = settings.UPLOAD_FOLDER / "hls" / str(video_id)
-    hls_dir.mkdir(parents=True, exist_ok=True)
+        if video.hls_ready:
+            video.transcode_status = "ready"
+            video.transcode_progress = 100
+            video.transcode_error = None
+            await db.commit()
+            logger.info("transcode_skipped_ready", video_id=video_id)
+            return
+        await db.execute(
+            update(Video).where(Video.id == video_id)
+            .values(transcode_status="processing", transcode_progress=0,
+                    transcode_error=None)
+        )
+        await db.commit()
 
     # 进度上报：ffmpeg 线程 → 事件循环，节流（≥2s 且进度递增）写库
     loop = asyncio.get_running_loop()
@@ -158,13 +173,19 @@ async def transcode_hls(video_id: int, src_path: str):
         async with AsyncSessionLocal() as db:
             await db.execute(
                 update(Video).where(Video.id == video_id)
-                .values(transcode_progress=pct))
+                .values(transcode_status="processing", transcode_progress=pct))
             await db.commit()
 
     def _cb(pct: int):
         asyncio.run_coroutine_threadsafe(_set_progress(pct), loop)
 
-    ok = await build_hls(src_path, hls_dir, progress_cb=_cb)
+    hls_dir = settings.UPLOAD_FOLDER / "hls" / str(video_id)
+    try:
+        hls_dir.mkdir(parents=True, exist_ok=True)
+        ok = await build_hls(src_path, hls_dir, progress_cb=_cb)
+    except Exception as e:
+        logger.error("hls_transcode_task_error", video_id=video_id, error=str(e))
+        ok = False
 
     async with AsyncSessionLocal() as db:
         # 转码期间被拒绝 → 丢弃切片
@@ -172,11 +193,21 @@ async def transcode_hls(video_id: int, src_path: str):
         if video and video.status == "rejected":
             if hls_dir.exists():
                 shutil.rmtree(hls_dir, ignore_errors=True)
+            video.transcode_status = "not_required"
+            video.transcode_progress = 0
+            video.transcode_error = None
+            await db.commit()
             logger.info("transcode_discarded_rejected", video_id=video_id)
             return
-        await db.execute(update(Video).where(Video.id == video_id)
-                         .values(hls_ready=ok,
-                                 transcode_progress=100 if ok else 0))
+        await db.execute(
+            update(Video).where(Video.id == video_id)
+            .values(
+                hls_ready=ok,
+                transcode_progress=100 if ok else 0,
+                transcode_status="ready" if ok else "failed",
+                transcode_error=None if ok else "转码失败，请重试。",
+            )
+        )
         await db.commit()
 
     if ok:
@@ -187,6 +218,50 @@ async def transcode_hls(video_id: int, src_path: str):
 
 async def download_scraped_video(scraped_id: int, source_url: str):
     """下载抓取的视频到本地"""
-    from app.routes.admin.scraper import _do_download
+    from app.routes.admin.scraper import _run_download
 
-    await _do_download(scraped_id, source_url)
+    await _run_download(scraped_id, source_url)
+
+
+async def sync_due_scrape_sources() -> int:
+    """同步到期的已启用来源；供 ARQ cron 调用。"""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.database import AsyncSessionLocal
+    from app.models import ScrapeSource, ScrapedVideoInfo
+    from app.routes.admin.scrape_adapters import canonicalize_url, discover_source
+    from app.routes.video.helpers import _validate_public_http_url
+
+    synced = 0
+    async with AsyncSessionLocal() as db:
+        sources = (await db.execute(select(ScrapeSource).where(ScrapeSource.enabled.is_(True)))).scalars().all()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        due = [s for s in sources if not s.last_synced_at or
+                s.last_synced_at <= now - timedelta(minutes=s.interval_minutes)]
+        for source in due:
+            try:
+                ok, reason = await _validate_public_http_url(source.url)
+                if not ok:
+                    raise RuntimeError(reason)
+                _, entries = await discover_source(source.url, source.adapter)
+                for entry in entries:
+                    url = canonicalize_url(entry.get("url", ""))
+                    if not url:
+                        continue
+                    ok, _ = await _validate_public_http_url(url)
+                    if not ok:
+                        continue
+                    existing = (await db.execute(select(ScrapedVideoInfo).where(
+                        (ScrapedVideoInfo.canonical_url == url) |
+                        ((ScrapedVideoInfo.canonical_url.is_(None)) & (ScrapedVideoInfo.source_url == url))
+                    ))).scalar_one_or_none()
+                    if not existing:
+                        db.add(ScrapedVideoInfo(source_url=url, canonical_url=url, source_id=source.id,
+                                                title=entry.get("title") or "Untitled"))
+                source.last_synced_at = now
+                source.last_error = None
+                synced += 1
+            except Exception as e:
+                source.last_error = str(e)[:1000]
+        await db.commit()
+    return synced

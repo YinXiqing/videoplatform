@@ -31,14 +31,16 @@ async def close_pool():
         _pool = None
 
 
-async def enqueue(name: str, *args, **kwargs) -> bool:
+async def enqueue(name: str, *args, _job_id: str | None = None, **kwargs) -> bool:
     """把任务入队到 ARQ。返回是否成功入队（失败时已回退进程内执行）。"""
     try:
         pool = await _get_pool()
-        await pool.enqueue_job(name, *args, **kwargs)
+        await pool.enqueue_job(name, *args, _job_id=_job_id, **kwargs)
         return True
     except Exception as e:
         logger.error("arq_enqueue_failed", name=name, error=str(e))
+        if settings.ENVIRONMENT.lower() in {"production", "prod"}:
+            raise RuntimeError("任务队列不可用，生产环境禁止进程内降级") from e
         await _run_inline(name, *args, **kwargs)
         return False
 

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
 import api from "@/lib/api";
+import { hasMobileNavigation, isAuthPath } from "@/lib/navigation";
 import NotificationBell from "./NotificationBell";
 import ThemeToggle from "./ThemeToggle";
 
@@ -15,10 +16,16 @@ export default function Navbar() {
 	const pathname = usePathname();
 	const router = useRouter();
 	const searchParams = useSearchParams();
+	const uploadHref = user ? "/upload" : "/login?returnTo=%2Fupload";
+	const authPage = isAuthPath(pathname);
+	const showSearch = !authPage;
 	const [q, setQ] = useState("");
 	const [showHistory, setShowHistory] = useState(false);
 	const [searchHistory, setSearchHistory] = useState<string[]>([]);
 	const [suggestions, setSuggestions] = useState<string[]>([]);
+	const [activeSuggestion, setActiveSuggestion] = useState(-1);
+	const dropdownItems = q.trim() ? suggestions : searchHistory;
+	const dropdownVisible = showHistory && dropdownItems.length > 0;
 
 	useEffect(() => {
 		if (pathname === "/search") setQ(searchParams.get("search") || "");
@@ -40,7 +47,7 @@ export default function Navbar() {
 	};
 
 	useEffect(() => {
-		if (!q.trim()) {
+		if (!showSearch || !q.trim()) {
 			setSuggestions([]);
 			return;
 		}
@@ -61,7 +68,7 @@ export default function Navbar() {
 			clearTimeout(timer);
 			controller.abort();
 		};
-	}, [q]);
+	}, [q, showSearch]);
 
 	const handleSearch = (e: React.FormEvent) => {
 		e.preventDefault();
@@ -78,6 +85,28 @@ export default function Navbar() {
 		router.push(`/search?search=${encodeURIComponent(term)}`);
 	};
 
+	const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+		if (!dropdownVisible) return;
+		if (e.key === "ArrowDown") {
+			e.preventDefault();
+			setActiveSuggestion((index) =>
+				Math.min(index + 1, dropdownItems.length - 1),
+			);
+		} else if (e.key === "ArrowUp") {
+			e.preventDefault();
+			setActiveSuggestion((index) => Math.max(index - 1, 0));
+		} else if (e.key === "Enter" && activeSuggestion >= 0) {
+			e.preventDefault();
+			handleHistoryClick(dropdownItems[activeSuggestion]);
+		} else if (e.key === "Escape") {
+			setShowHistory(false);
+		}
+	};
+
+	useEffect(() => {
+		setActiveSuggestion(-1);
+	}, [q, showHistory]);
+
 	const removeHistory = (term: string, e: React.MouseEvent) => {
 		e.stopPropagation();
 		setSearchHistory((prev) => prev.filter((h) => h !== term));
@@ -92,87 +121,69 @@ export default function Navbar() {
 		router.push("/");
 	};
 
-	// 搜索下拉（历史/建议），桌面与移动端输入框共用
-	const searchDropdown =
-		showHistory && searchHistory.length > 0 ? (
-			<div className="absolute top-full left-0 right-0 mt-1 bg-white dark:bg-[#2a2a2a] rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 py-1 z-50">
-				{q.trim()
-					? suggestions.map((s) => (
-							<div
-								key={s}
-								onMouseDown={() => {
-									setQ(s);
-								}}
-								className="px-4 py-2 hover:bg-gray-50 dark:hover:bg-gray-700 cursor-pointer text-sm text-gray-700 dark:text-gray-300"
-							>
-								{s}
-							</div>
-						))
-					: searchHistory.map((term) => (
-							<div
-								key={term}
-								onClick={() => handleHistoryClick(term)}
-								className="flex items-center justify-between px-4 py-2 hover:bg-gray-50 dark:hover:bg-gray-700 cursor-pointer text-sm text-gray-700 dark:text-gray-300"
-							>
-								<span className="flex items-center gap-2">
-									<svg
-										className="w-3.5 h-3.5 text-gray-400"
-										fill="none"
-										stroke="currentColor"
-										viewBox="0 0 24 24"
-									>
-										<path
-											strokeLinecap="round"
-											strokeLinejoin="round"
-											strokeWidth={2}
-											d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-										/>
-									</svg>
-									{term}
-								</span>
-								<button
-									onClick={(e) => removeHistory(term, e)}
-									className="text-gray-300 hover:text-gray-500"
-								>
-									<svg
-										className="w-3.5 h-3.5"
-										fill="none"
-										stroke="currentColor"
-										viewBox="0 0 24 24"
-									>
-										<path
-											strokeLinecap="round"
-											strokeLinejoin="round"
-											strokeWidth={2}
-											d="M6 18L18 6M6 6l12 12"
-										/>
-									</svg>
-								</button>
-							</div>
-						))}
-			</div>
-		) : null;
+	// Search suggestions are available even before the user has search history.
+	const searchDropdown = dropdownVisible ? (
+		<ul
+			aria-label={q.trim() ? "搜索建议" : "搜索历史"}
+			className="absolute top-full left-0 right-0 mt-1 bg-white dark:bg-[#2a2a2a] rounded-xl shadow-lg border border-gray-100 dark:border-gray-700 py-1 z-50"
+		>
+			{dropdownItems.map((term, index) => (
+				<li
+					key={term}
+					className={`flex items-center justify-between px-2 py-1 text-sm text-gray-700 dark:text-gray-300 ${
+						activeSuggestion === index
+							? "bg-gray-100 dark:bg-gray-700"
+							: "hover:bg-gray-50 dark:hover:bg-gray-700"
+					}`}
+				>
+					<button
+						type="button"
+						onMouseDown={(e) => e.preventDefault()}
+						onClick={() => handleHistoryClick(term)}
+						className="flex-1 text-left px-2 py-1.5"
+					>
+						{term}
+					</button>
+					{!q.trim() && (
+						<button
+							type="button"
+							aria-label={`删除搜索记录：${term}`}
+							onMouseDown={(e) => e.preventDefault()}
+							onClick={(e) => removeHistory(term, e)}
+							className="px-2 py-1.5 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
+						>
+							×
+						</button>
+					)}
+				</li>
+			))}
+		</ul>
+	) : null;
 
 	return (
 		<>
 			<header className="bg-white dark:bg-[#0f0f0f] sticky top-0 z-30">
 				<div className="flex items-center h-14">
-					<div className="hidden md:flex flex-shrink-0 items-center justify-center w-16">
+					{!authPage && (
+						<div className="hidden md:flex flex-shrink-0 items-center justify-center w-16">
+							<button
+								onClick={toggle}
+								className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+								aria-label="菜单"
+							>
+								<Menu className="w-5 h-5 text-gray-600 dark:text-gray-400" />
+							</button>
+						</div>
+					)}
+					{!authPage && (
 						<button
 							onClick={toggle}
-							className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+							className="md:hidden p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors flex-shrink-0 ml-2"
 							aria-label="菜单"
 						>
 							<Menu className="w-5 h-5 text-gray-600 dark:text-gray-400" />
 						</button>
-					</div>
-					<button
-						onClick={toggle}
-						className="md:hidden p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors flex-shrink-0 ml-2"
-						aria-label="菜单"
-					>
-						<Menu className="w-5 h-5 text-gray-600 dark:text-gray-400" />
-					</button>
+					)}
 					<Link
 						href="/"
 						className="flex items-center gap-2 flex-shrink-0 ml-1 md:ml-0"
@@ -191,37 +202,45 @@ export default function Navbar() {
 						</span>
 					</Link>
 					<div className="hidden md:flex flex-1 justify-center px-4">
-						<form onSubmit={handleSearch} className="w-full max-w-lg">
-							<div className="relative">
-								<input
-									type="text"
-									value={q}
-									onChange={(e) => setQ(e.target.value)}
-									onFocus={() => setShowHistory(true)}
-									onBlur={() => setTimeout(() => setShowHistory(false), 150)}
-									placeholder="搜索视频..."
-									className="w-full pl-4 pr-9 py-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-400 focus:bg-white dark:focus:bg-[#333] transition-all"
-								/>
-								<button
-									type="submit"
-									className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-primary-600 transition-colors"
-								>
-									<Search className="w-3.5 h-3.5" />
-								</button>
-								{searchDropdown}
-							</div>
-						</form>
+						{showSearch && (
+							<form onSubmit={handleSearch} className="w-full max-w-lg">
+								<div className="relative">
+									<input
+										type="text"
+										value={q}
+										onChange={(e) => setQ(e.target.value)}
+										onFocus={() => setShowHistory(true)}
+										onBlur={() => setTimeout(() => setShowHistory(false), 150)}
+										onKeyDown={handleSearchKeyDown}
+										role="combobox"
+										aria-autocomplete="list"
+										aria-expanded={dropdownVisible}
+										placeholder="搜索视频..."
+										className="w-full pl-4 pr-9 py-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-400 focus:bg-white dark:focus:bg-[#333] transition-all"
+									/>
+									<button
+										type="submit"
+										className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-primary-600 transition-colors"
+									>
+										<Search className="w-3.5 h-3.5" />
+									</button>
+									{searchDropdown}
+								</div>
+							</form>
+						)}
 					</div>
 					<div className="flex items-center gap-2 flex-shrink-0 pr-4">
-						{user ? (
+						{!authPage && (
+							<Link
+								href={uploadHref}
+								className="hidden sm:flex items-center gap-1 text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 transition-colors px-2 py-1 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800"
+							>
+								<Upload className="w-4 h-4" />
+								<span className="hidden md:block">上传</span>
+							</Link>
+						)}
+						{user && !authPage ? (
 							<>
-								<Link
-									href="/upload"
-									className="hidden sm:flex items-center gap-1 text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 transition-colors px-2 py-1 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800"
-								>
-									<Upload className="w-4 h-4" />
-									<span className="hidden md:block">上传</span>
-								</Link>
 								<ThemeToggle />
 								<NotificationBell />
 								<Link
@@ -253,45 +272,55 @@ export default function Navbar() {
 						) : (
 							<>
 								<ThemeToggle />
-								<Link
-									href="/login"
-									className="text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 px-2"
-								>
-									登录
-								</Link>
-								<Link
-									href="/register"
-									className="bg-primary-600 text-white px-3 py-1.5 rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
-								>
-									注册
-								</Link>
+								{!user && (
+									<>
+										<Link
+											href="/login"
+											className="text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-primary-400 px-2"
+										>
+											登录
+										</Link>
+										<Link
+											href="/register"
+											className="bg-primary-600 text-white px-3 py-1.5 rounded-lg text-sm font-medium hover:bg-primary-700 transition-colors"
+										>
+											注册
+										</Link>
+									</>
+								)}
 							</>
 						)}
 					</div>
 				</div>
-				<div className="md:hidden px-4 pb-2">
-					<form onSubmit={handleSearch} className="relative">
-						<input
-							type="text"
-							value={q}
-							onChange={(e) => setQ(e.target.value)}
-							onFocus={() => setShowHistory(true)}
-							onBlur={() => setTimeout(() => setShowHistory(false), 150)}
-							placeholder="搜索视频..."
-							className="w-full pl-4 pr-9 py-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all"
-						/>
-						<button
-							type="submit"
-							className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-primary-600"
-						>
-							<Search className="w-3.5 h-3.5" />
-						</button>
-						{searchDropdown}
-					</form>
-				</div>
+				{showSearch && (
+					<div className="md:hidden px-4 pb-2">
+						<form onSubmit={handleSearch} className="relative">
+							<input
+								type="text"
+								value={q}
+								onChange={(e) => setQ(e.target.value)}
+								onFocus={() => setShowHistory(true)}
+								onBlur={() => setTimeout(() => setShowHistory(false), 150)}
+								onKeyDown={handleSearchKeyDown}
+								role="combobox"
+								aria-autocomplete="list"
+								aria-expanded={dropdownVisible}
+								placeholder="搜索视频..."
+								className="w-full pl-4 pr-9 py-1.5 rounded-full border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all"
+							/>
+							<button
+								type="submit"
+								className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-primary-600"
+							>
+								<Search className="w-3.5 h-3.5" />
+							</button>
+							{searchDropdown}
+						</form>
+					</div>
+				)}
 			</header>
 
-			{!pathname.startsWith("/admin") && !pathname.startsWith("/video/") && (
+			{hasMobileNavigation(pathname) && (
 				<nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white dark:bg-[#0f0f0f] border-t border-gray-200 dark:border-gray-800 z-50 flex">
 					{[
 						{
@@ -305,7 +334,7 @@ export default function Navbar() {
 							d: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z",
 						},
 						{
-							href: user ? "/upload" : "/login",
+							href: uploadHref,
 							label: "上传",
 							d: "M12 4v16m8-8H4",
 						},

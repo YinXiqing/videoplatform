@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
+import { validatePassword } from "@/lib/password";
 
 export default function Register() {
 	const [form, setForm] = useState({
@@ -27,7 +28,8 @@ export default function Register() {
 		if (form.username.length < 3) return setError("用户名至少需要3个字符");
 		if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email))
 			return setError("请输入有效的邮箱地址");
-		if (form.password.length < 6) return setError("密码至少需要6个字符");
+		const passwordError = validatePassword(form.password);
+		if (passwordError) return setError(passwordError);
 		if (form.password !== form.confirmPassword)
 			return setError("两次输入的密码不一致");
 		setLoading(true);
@@ -59,7 +61,7 @@ export default function Register() {
 			name: "password" as const,
 			label: "密码",
 			type: "password",
-			placeholder: "请输入密码（至少6个字符）",
+			placeholder: "请输入密码（至少8位，包含字母和数字）",
 		},
 		{
 			name: "confirmPassword" as const,
@@ -82,9 +84,9 @@ export default function Register() {
 							<path d="M8 9a3 3 0 100-6 3 3 0 000 6zM8 11a6 6 0 016 6H2a6 6 0 016-6zM16 7a1 1 0 10-2 0v1h-1a1 1 0 100 2h1v1a1 1 0 102 0v-1h1a1 1 0 100-2h-1V7z" />
 						</svg>
 					</div>
-					<h2 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
+					<h1 className="text-2xl font-extrabold text-gray-900 dark:text-gray-100">
 						创建账号
-					</h2>
+					</h1>
 					<p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
 						已有账号？
 						<Link
@@ -97,25 +99,47 @@ export default function Register() {
 				</div>
 				<form onSubmit={handleSubmit} className="space-y-4">
 					{error && (
-						<div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm">
+						<div
+							id="register-error"
+							role="alert"
+							className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg text-sm"
+						>
 							{error}
 						</div>
 					)}
 					{success && (
-						<div className="bg-green-50 border border-green-200 text-green-700 px-4 py-3 rounded-lg text-sm">
+						<div
+							role="status"
+							aria-live="polite"
+							className="bg-green-50 border border-green-200 text-green-700 px-4 py-3 rounded-lg text-sm"
+						>
 							{success}
 						</div>
 					)}
 					{fields.map((f) => (
 						<div key={f.name}>
-							<label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+							<label
+								htmlFor={`register-${f.name}`}
+								className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+							>
 								{f.label}
 							</label>
 							<input
+								id={`register-${f.name}`}
 								type={f.type}
 								required
+								autoComplete={
+									f.name === "username"
+										? "username"
+										: f.name === "email"
+											? "email"
+											: "new-password"
+								}
 								value={form[f.name]}
-								onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}
+								onChange={(e) => {
+									setForm({ ...form, [f.name]: e.target.value });
+									setError("");
+								}}
 								className="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:bg-[#2a2a2a] dark:text-gray-100 dark:focus:ring-primary-400 dark:bg-[#2a2a2a] dark:text-gray-100 dark:placeholder-gray-500"
 								placeholder={f.placeholder}
 							/>
@@ -123,10 +147,11 @@ export default function Register() {
 					))}
 					<button
 						type="submit"
-						disabled={loading}
+						disabled={loading || !!success}
+						aria-busy={loading}
 						className="w-full py-2.5 bg-primary-600 text-white text-sm font-medium rounded-md hover:bg-primary-700 disabled:opacity-50 transition-colors"
 					>
-						{loading ? "注册中..." : "注册"}
+						{loading ? "注册中..." : success ? "注册成功" : "注册"}
 					</button>
 				</form>
 			</div>

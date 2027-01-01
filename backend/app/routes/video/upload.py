@@ -125,7 +125,8 @@ async def upload_video(
         record = Video(title=title.strip(), description=description.strip(), tags=tags.strip(),
                        filename=filename, cover_image=cover_filename, file_size=total,
                        duration=duration, user_id=user.id, status="pending",
-                       category_id=category_id, width=width, height=height)
+                       category_id=category_id, width=width, height=height,
+                       transcode_status="queued")
         db.add(record)
         await db.flush()  # 拿到 record.id，供指纹入库
         if fingerprints:
@@ -144,5 +145,10 @@ async def upload_video(
         raise HTTPException(500, "上传失败，请重试")
 
     from app.task_queue import enqueue
-    await enqueue("transcode_hls", record.id, str(settings.UPLOAD_FOLDER / filename))
+    try:
+        await enqueue("transcode_hls", record.id, str(settings.UPLOAD_FOLDER / filename))
+    except RuntimeError:
+        record.transcode_status = "failed"
+        record.transcode_error = "任务队列暂不可用，请稍后重试。"
+        await db.commit()
     return {"message": "Video uploaded successfully. Awaiting admin approval.", "video": record.to_dict()}

@@ -13,7 +13,10 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 	const { user, loading } = useAuth();
 	const router = useRouter();
 	useEffect(() => {
-		if (!loading && !user) router.replace("/login");
+		if (!loading && !user) {
+			const returnTo = `${window.location.pathname}${window.location.search}`;
+			router.replace(`/login?returnTo=${encodeURIComponent(returnTo)}`);
+		}
 	}, [user, loading, router]);
 	if (loading) return <Spinner />;
 	if (!user) return null;
@@ -25,8 +28,10 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
 	const router = useRouter();
 	useEffect(() => {
 		if (!loading) {
-			if (!user) router.replace("/login");
-			else if (!isAdmin()) router.replace("/");
+			if (!user) {
+				const returnTo = `${window.location.pathname}${window.location.search}`;
+				router.replace(`/login?returnTo=${encodeURIComponent(returnTo)}`);
+			} else if (!isAdmin()) router.replace("/");
 		}
 	}, [user, loading, router, isAdmin]);
 	if (loading) return <Spinner />;

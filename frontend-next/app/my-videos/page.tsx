@@ -7,6 +7,7 @@ import ConfirmDialog from "@/components/ConfirmDialog";
 import VideoPreviewModal from "@/components/VideoPreviewModal";
 import { useModalDismiss } from "@/hooks/useModalDismiss";
 import api from "@/lib/api";
+import { getTranscodeLabel } from "@/lib/transcode";
 import type { Video } from "@/types";
 
 declare global {
@@ -52,6 +53,20 @@ function statusBadge(s: string) {
 	);
 }
 
+function transcodeBadge(status: Video["transcode_status"], progress: number) {
+	const label = getTranscodeLabel(status, progress);
+	if (!label) return null;
+	const color =
+		status === "failed"
+			? "bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-300"
+			: "bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300";
+	return (
+		<span className={`px-2 py-1 text-xs font-medium rounded-full ${color}`}>
+			{label}
+		</span>
+	);
+}
+
 type EditingVideo = Video & { tags: string[] };
 type ConfirmState = {
 	isOpen: boolean;
@@ -64,6 +79,9 @@ type ConfirmState = {
 export default function MyVideos() {
 	const [videos, setVideos] = useState<Video[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [loadError, setLoadError] = useState("");
+	const [actionError, setActionError] = useState("");
+	const [retryingId, setRetryingId] = useState<number | null>(null);
 	const [activeTab, setActiveTab] = useState("all");
 	const [editing, setEditing] = useState<EditingVideo | null>(null);
 	const [confirm, setConfirm] = useState<ConfirmState>({ isOpen: false });
@@ -77,28 +95,46 @@ export default function MyVideos() {
 		if (!silent) setLoading(true);
 		try {
 			const res = await api.get("/video/my-videos", {
-				params: { page: p, per_page: PER_PAGE },
+				params: { page: p, per_page: PER_PAGE, status: activeTab },
 			});
 			setVideos(res.data.videos);
 			setTotalPages(res.data.pages);
+			setLoadError("");
 		} catch {
+			if (!silent) setLoadError("加载视频失败，请检查网络后重试。");
 		} finally {
 			if (!silent) setLoading(false);
 		}
 	};
 	useEffect(() => {
 		fetchVideos(page);
-	}, [page]);
+	}, [page, activeTab]);
 
 	// 存在转码中的视频时轮询进度（5s），转码完成自动停止
 	const transcoding = videos.some(
-		(v) => v.status === "pending" && !v.hls_ready,
+		(v) =>
+			v.transcode_status === "queued" || v.transcode_status === "processing",
 	);
 	useEffect(() => {
 		if (!transcoding) return;
 		const t = setInterval(() => fetchVideos(page, true), 5000);
 		return () => clearInterval(t);
-	}, [transcoding, page]);
+	}, [transcoding, page, activeTab]);
+
+	const retryTranscode = async (id: number) => {
+		setRetryingId(id);
+		setActionError("");
+		try {
+			await api.post(`/video/my-videos/${id}/transcode/retry`);
+			await fetchVideos(page);
+		} catch (err: any) {
+			setActionError(
+				err.response?.data?.detail || "重新提交转码失败，请稍后重试。",
+			);
+		} finally {
+			setRetryingId(null);
+		}
+	};
 
 	const deleteVideo = (id: number) =>
 		setConfirm({
@@ -109,8 +145,11 @@ export default function MyVideos() {
 			onConfirm: async () => {
 				try {
 					await api.delete(`/video/my-videos/${id}/delete`);
+					setActionError("");
 					fetchVideos(page);
-				} catch {}
+				} catch {
+					setActionError("删除视频失败，请重试。");
+				}
 				setConfirm({ isOpen: false });
 			},
 		});
@@ -130,8 +169,11 @@ export default function MyVideos() {
 						tags: editing.tags,
 					});
 					setEditing(null);
+					setActionError("");
 					fetchVideos(page);
-				} catch {}
+				} catch {
+					setActionError("保存视频信息失败，请重试。");
+				}
 				setConfirm({ isOpen: false });
 			},
 		});
@@ -142,9 +184,6 @@ export default function MyVideos() {
 		{ id: "pending", label: "审核中" },
 		{ id: "rejected", label: "已拒绝" },
 	];
-	const filtered =
-		activeTab === "all" ? videos : videos.filter((v) => v.status === activeTab);
-
 	return (
 		<RequireAuth>
 			<div className="min-h-screen bg-gray-50 dark:bg-[#0f0f0f] py-8">
@@ -165,7 +204,11 @@ export default function MyVideos() {
 							{tabs.map((t) => (
 								<button
 									key={t.id}
-									onClick={() => setActiveTab(t.id)}
+									onClick={() => {
+										setActiveTab(t.id);
+										setPage(1);
+									}}
+									aria-pressed={activeTab === t.id}
 									className={`flex-1 py-4 text-sm font-medium border-b-2 transition-colors ${activeTab === t.id ? "border-primary-600 text-primary-600" : "border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:text-gray-300"}`}
 								>
 									{t.label}
@@ -173,6 +216,15 @@ export default function MyVideos() {
 							))}
 						</div>
 					</div>
+
+					{actionError && (
+						<div
+							className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400"
+							role="alert"
+						>
+							{actionError}
+						</div>
+					)}
 
 					<div className="bg-white dark:bg-[#1f1f1f] rounded-b-xl shadow-sm">
 						{loading ? (
@@ -190,9 +242,22 @@ export default function MyVideos() {
 									</div>
 								))}
 							</div>
-						) : filtered.length > 0 ? (
+						) : loadError ? (
+							<div className="p-8 text-center" role="alert">
+								<p className="text-sm text-red-600 dark:text-red-400 mb-3">
+									{loadError}
+								</p>
+								<button
+									type="button"
+									onClick={() => fetchVideos(page)}
+									className="px-4 py-2 text-sm rounded-lg bg-primary-600 text-white hover:bg-primary-700"
+								>
+									重试
+								</button>
+							</div>
+						) : videos.length > 0 ? (
 							<div className="divide-y divide-gray-100 dark:divide-gray-800">
-								{filtered.map((v) => (
+								{videos.map((v) => (
 									<div
 										key={v.id}
 										className="px-4 sm:px-6 py-4 hover:bg-gray-50 dark:hover:bg-gray-800"
@@ -230,20 +295,38 @@ export default function MyVideos() {
 															{v.title}
 														</Link>
 													</h3>
-													{v.status === "pending" && !v.hls_ready ? (
-														<span className="px-2 py-1 text-xs font-medium rounded-full bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300">
-															{v.transcode_progress > 0
-																? `转码中 ${v.transcode_progress}%`
-																: "转码中"}
-														</span>
-													) : (
-														statusBadge(v.status)
-													)}
+													<div className="flex flex-wrap justify-end gap-2">
+														{statusBadge(v.status)}
+														{v.status !== "rejected" &&
+															transcodeBadge(
+																v.transcode_status,
+																v.transcode_progress,
+															)}
+													</div>
 												</div>
 												<p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
 													{fmt(v.view_count)} 次观看 ·{" "}
 													{new Date(v.created_at).toLocaleDateString()}
 												</p>
+												{v.status !== "rejected" &&
+													v.transcode_status === "failed" && (
+														<div className="mt-2 flex flex-wrap items-center gap-3">
+															<p className="text-xs text-red-600 dark:text-red-400">
+																{v.transcode_error ||
+																	"视频处理失败，可重新提交转码。"}
+															</p>
+															<button
+																type="button"
+																onClick={() => retryTranscode(v.id)}
+																disabled={retryingId === v.id}
+																className="px-2.5 py-1 text-xs rounded-lg bg-primary-600 text-white hover:bg-primary-700 disabled:opacity-50"
+															>
+																{retryingId === v.id
+																	? "正在提交..."
+																	: "重试转码"}
+															</button>
+														</div>
+													)}
 												<div className="flex items-center gap-2 mt-2">
 													<button
 														onClick={() => setPreview(v)}

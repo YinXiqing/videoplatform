@@ -78,6 +78,10 @@ class Video(Base):
     http_headers: Mapped[str | None] = mapped_column(Text)  # JSON，存抓取时的请求头
     hls_ready: Mapped[bool] = mapped_column(Boolean, default=False)
     transcode_progress: Mapped[int] = mapped_column(Integer, default=0)  # 转码进度 0-100（成功=100）
+    transcode_status: Mapped[str] = mapped_column(
+        String(20), default="not_required", server_default="not_required"
+    )
+    transcode_error: Mapped[str | None] = mapped_column(Text)
     width: Mapped[int] = mapped_column(Integer, default=0)  # 已按旋转元数据修正
     height: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
@@ -117,6 +121,8 @@ class Video(Base):
             "page_url": self.page_url,
             "hls_ready": self.hls_ready,
             "transcode_progress": self.transcode_progress,
+            "transcode_status": "ready" if self.hls_ready else self.transcode_status,
+            "transcode_error": None if self.hls_ready else self.transcode_error,
             "width": self.width, "height": self.height,
             "orientation": ("portrait" if self.height > self.width
                             else "landscape" if self.width > 0 else None),
@@ -265,3 +271,50 @@ class ScrapedVideoInfo(Base):
     is_m3u8: Mapped[bool] = mapped_column(Boolean, default=False)
     video_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     resolution: Mapped[str | None] = mapped_column(String(20))  # 如 "1920x1080"
+    pipeline_state: Mapped[str] = mapped_column(String(30), default="discovered", index=True)
+    error_code: Mapped[str | None] = mapped_column(String(50))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    source_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("scrape_sources.id", ondelete="SET NULL"), nullable=True, index=True)
+    canonical_url: Mapped[str | None] = mapped_column(Text, index=True)
+
+
+class ScrapeSource(Base):
+    __tablename__ = "scrape_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    adapter: Mapped[str] = mapped_column(String(30), nullable=False, default="ytdlp")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    cursor: Mapped[str | None] = mapped_column(Text)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class ScrapeArtifact(Base):
+    __tablename__ = "scrape_artifacts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scraped_id: Mapped[int] = mapped_column(Integer, ForeignKey("scraped_videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    uri: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    checksum: Mapped[str | None] = mapped_column(String(128))
+    metadata_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class ScrapeAttempt(Base):
+    __tablename__ = "scrape_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scraped_id: Mapped[int] = mapped_column(Integer, ForeignKey("scraped_videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running", index=True)
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    error_code: Mapped[str | None] = mapped_column(String(50))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)

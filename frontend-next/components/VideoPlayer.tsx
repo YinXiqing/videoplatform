@@ -46,8 +46,16 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 	const [reportReason, setReportReason] = useState(REPORT_REASONS[0]);
 	const [reportDetail, setReportDetail] = useState("");
 	const [reporting, setReporting] = useState(false);
+	const [startingOver, setStartingOver] = useState(false);
 
-	const { videoRef, playError, retry } = useVideoPlayback(video.id);
+	const {
+		videoRef,
+		playError,
+		retry,
+		resumePosition,
+		continueFromSaved,
+		startOver,
+	} = useVideoPlayback(video.id);
 	useVideoControls(videoRef);
 	const { favorited, following, followerCount, toggleFollow, toggleFavorite } =
 		useVideoSocial(video.id, video.user_id);
@@ -99,6 +107,18 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 
 	const showToast = (msg: string, type: "success" | "error" = "success") =>
 		setToast({ msg, type });
+
+	const handleStartOver = async () => {
+		setStartingOver(true);
+		unmuteOnce();
+		try {
+			await startOver();
+		} catch {
+			showToast("无法清除已保存的播放进度，请重试", "error");
+		} finally {
+			setStartingOver(false);
+		}
+	};
 
 	const tags = (video.tags || []).filter(Boolean);
 	const { data: relatedVideos = [], isLoading: relatedLoading } = useQuery({
@@ -159,7 +179,9 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 
 	const submitReport = async () => {
 		if (!user) {
-			router.push("/login");
+			router.push(
+				`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+			);
 			return;
 		}
 		setReporting(true);
@@ -226,6 +248,37 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 								onPointerDown={unmuteOnce}
 								onKeyDown={unmuteOnce}
 							/>
+							{resumePosition !== null && (
+								<fieldset className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/75 p-4 text-center text-white">
+									<legend className="text-lg font-semibold">
+										继续上次播放？
+									</legend>
+									<p className="mt-1 text-sm text-gray-300">
+										上次看到 {dur(Math.floor(resumePosition))}
+									</p>
+									<div className="mt-4 flex flex-wrap justify-center gap-3">
+										<button
+											type="button"
+											disabled={startingOver}
+											onClick={() => {
+												unmuteOnce();
+												continueFromSaved();
+											}}
+											className="rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium hover:bg-primary-700 disabled:opacity-50"
+										>
+											继续观看
+										</button>
+										<button
+											type="button"
+											disabled={startingOver}
+											onClick={handleStartOver}
+											className="rounded-lg bg-white/15 px-4 py-2 text-sm font-medium hover:bg-white/25 disabled:opacity-50"
+										>
+											{startingOver ? "处理中..." : "从头播放"}
+										</button>
+									</div>
+								</fieldset>
+							)}
 							<div className="absolute top-3 right-3 z-10">
 								{rateMenuOpen && (
 									<div className="mb-1 bg-black/80 backdrop-blur rounded-lg overflow-hidden shadow-lg">
@@ -277,7 +330,14 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 
 							<div className="flex items-center gap-2">
 								<button
-									onClick={user ? toggleFavorite : () => router.push("/login")}
+									onClick={
+										user
+											? toggleFavorite
+											: () =>
+													router.push(
+														`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+													)
+									}
 									className={`flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors ${favorited ? "bg-red-50 dark:bg-red-900/20 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30" : "bg-gray-100 dark:bg-[#2a2a2a] text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-[#333]"}`}
 								>
 									<svg
@@ -318,7 +378,7 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 									</a>
 								) : (
 									<Link
-										href="/login"
+										href={`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`}
 										className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-100 dark:bg-[#2a2a2a] hover:bg-gray-200 dark:hover:bg-[#333] text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-colors"
 									>
 										<svg
@@ -340,7 +400,13 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 
 								<button
 									type="button"
-									onClick={() => setReportOpen(true)}
+									onClick={() =>
+										user
+											? setReportOpen(true)
+											: router.push(
+													`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+												)
+									}
 									className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-100 dark:bg-[#2a2a2a] hover:bg-gray-200 dark:hover:bg-[#333] text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-colors"
 								>
 									<svg
@@ -399,7 +465,14 @@ export default function VideoPlayer({ video: initialVideo }: { video: Video }) {
 							</div>
 							{user?.id !== video.user_id && (
 								<button
-									onClick={user ? toggleFollow : () => router.push("/login")}
+									onClick={
+										user
+											? toggleFollow
+											: () =>
+													router.push(
+														`/login?returnTo=${encodeURIComponent(`/video/${video.id}`)}`,
+													)
+									}
 									className={`shrink-0 px-3 py-1.5 text-sm rounded-lg font-medium transition-colors ${following ? "bg-gray-100 dark:bg-[#2a2a2a] text-gray-600 dark:text-gray-400" : "bg-primary-600 text-white hover:bg-primary-700"}`}
 								>
 									{following ? "已订阅" : "订阅"}

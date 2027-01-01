@@ -3,12 +3,13 @@
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.deps import get_db, get_current_user, get_optional_user
 from app.models import Video, User, Category
 from app.routes.video.helpers import _delete_video, paginate
+from config import settings
 
 router = APIRouter(tags=["video"])
 
@@ -97,12 +98,71 @@ async def get_video_detail(video_id: int, db: AsyncSession = Depends(get_db),
 
 @router.get("/my-videos")
 async def get_my_videos(page: int = 1, per_page: int = Query(10, le=100),
+                        status: str = Query("all", pattern="^(all|pending|approved|rejected)$"),
                         db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     q = (select(Video).options(selectinload(Video.author_rel), selectinload(Video.category_rel))
-         .where(Video.user_id == user.id).order_by(Video.created_at.desc()))
+         .where(Video.user_id == user.id))
+    if status != "all":
+        q = q.where(Video.status == status)
+    q = q.order_by(Video.created_at.desc())
     items, total, pages = await paginate(db, q, page, per_page)
     return {"videos": [v.to_dict() for v in items], "total": total,
             "pages": pages, "current_page": page, "per_page": per_page}
+
+
+@router.post("/my-videos/{video_id}/transcode/retry")
+async def retry_video_transcode(
+    video_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    video = await db.get(Video, video_id)
+    if not video or video.user_id != user.id:
+        raise HTTPException(404, "视频不存在")
+    if video.status == "rejected":
+        raise HTTPException(409, "已拒绝的视频不能重新转码")
+    if video.hls_ready or video.transcode_status != "failed":
+        raise HTTPException(409, "当前视频没有可重试的转码任务")
+
+    source_path = settings.UPLOAD_FOLDER / video.filename
+    if not source_path.is_file():
+        video.transcode_error = "源视频文件不存在，无法重试。"
+        await db.commit()
+        raise HTTPException(409, video.transcode_error)
+
+    result = await db.execute(
+        update(Video)
+        .where(
+            Video.id == video_id,
+            Video.user_id == user.id,
+            Video.status != "rejected",
+            Video.hls_ready.is_(False),
+            Video.transcode_status == "failed",
+        )
+        .values(
+            transcode_status="queued",
+            transcode_progress=0,
+            transcode_error=None,
+        )
+    )
+    if result.rowcount != 1:
+        raise HTTPException(409, "转码状态已变化，请刷新后重试")
+    await db.commit()
+    video.transcode_status = "queued"
+    video.transcode_progress = 0
+    video.transcode_error = None
+
+    from app.task_queue import enqueue
+
+    try:
+        await enqueue("transcode_hls", video.id, str(source_path))
+    except RuntimeError:
+        video.transcode_status = "failed"
+        video.transcode_error = "任务队列暂不可用，请稍后重试。"
+        await db.commit()
+        raise HTTPException(503, video.transcode_error)
+
+    return {"message": "已重新提交转码任务", "video": video.to_dict()}
 
 
 class VideoUpdate(BaseModel):

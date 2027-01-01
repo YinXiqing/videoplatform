@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 import cachetools
-from app.deps import get_db, get_current_user
+from app.deps import get_db, get_current_user, get_optional_user
 from app.models import User
 from app.logger import logger
 from config import settings
@@ -33,6 +33,14 @@ class ProfileUpdate(BaseModel):
     email: str | None = None
     password: str | None = None
 
+
+def _validate_password(password: str) -> None:
+    if len(password) < 8:
+        raise HTTPException(400, "密码长度至少为 8 个字符")
+    if not re.search(r"[a-zA-Z]", password) or not re.search(r"\d", password):
+        raise HTTPException(400, "密码必须包含字母和数字")
+
+
 @router.post("/register", status_code=201)
 @limiter.limit("3/minute")
 async def register(request: Request, data: RegisterIn, db: AsyncSession = Depends(get_db)):
@@ -42,10 +50,7 @@ async def register(request: Request, data: RegisterIn, db: AsyncSession = Depend
         raise HTTPException(400, "用户名长度必须在 3-80 个字符之间")
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "邮箱格式不正确")
-    if len(data.password) < 8:
-        raise HTTPException(400, "密码长度至少为 8 个字符")
-    if not re.search(r'[a-zA-Z]', data.password) or not re.search(r'\d', data.password):
-        raise HTTPException(400, "密码必须包含字母和数字")
+    _validate_password(data.password)
 
     existing = await db.execute(select(User).where(or_(User.username == username, User.email == email)))
     if existing.scalar_one_or_none():
@@ -85,8 +90,8 @@ async def login(request: Request, response: Response, data: LoginIn, db: AsyncSe
     return {"message": "Login successful", "access_token": token, "user": user.to_dict()}
 
 @router.get("/profile")
-async def get_profile(user: User = Depends(get_current_user)):
-    return {"user": user.to_dict()}
+async def get_profile(user: User | None = Depends(get_optional_user)):
+    return {"user": user.to_dict() if user else None}
 
 @router.post("/logout")
 async def logout(request: Request, response: Response):
@@ -108,8 +113,7 @@ async def update_profile(data: ProfileUpdate, user: User = Depends(get_current_u
             raise HTTPException(409, "邮箱已存在")
         user.email = email
     if data.password:
-        if len(data.password) < 6:
-            raise HTTPException(400, "密码长度至少为 6 个字符")
+        _validate_password(data.password)
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, user.set_password, data.password)
     await db.commit()
@@ -182,8 +186,7 @@ async def forgot_password(request: Request, data: ForgotPasswordIn, db: AsyncSes
 async def reset_password(data: ResetPasswordIn, db: AsyncSession = Depends(get_db)):
     from app.models import PasswordResetToken
 
-    if len(data.password) < 8:
-        raise HTTPException(400, "密码长度至少为 8 个字符")
+    _validate_password(data.password)
 
     record = (await db.execute(
         select(PasswordResetToken).where(PasswordResetToken.token == data.token, PasswordResetToken.used == False)

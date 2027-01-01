@@ -90,10 +90,11 @@ async def test_login_nonexistent_user(client):
 
 
 @pytest.mark.asyncio
-async def test_profile_unauthorized(client):
-    """未登录访问 profile 应返回 401"""
+async def test_profile_anonymous_returns_empty_user(client):
+    """匿名访问 profile 用于会话探测，不应返回认证错误"""
     res = await client.get("/api/auth/profile")
-    assert res.status_code == 401
+    assert res.status_code == 200
+    assert res.json()["user"] is None
 
 
 @pytest.mark.asyncio
@@ -107,6 +108,28 @@ async def test_profile_authorized(client):
     res = await client.get("/api/auth/profile", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     assert res.json()["user"]["username"] == "testuser_prof"
+
+
+@pytest.mark.asyncio
+async def test_profile_rejects_password_that_does_not_match_registration_policy(client):
+    payload = {
+        "username": "testuser_pwd",
+        "email": "testpwd@example.com",
+        "password": "secret123",
+    }
+    await client.post("/api/auth/register", json=payload)
+    login_res = await client.post(
+        "/api/auth/login",
+        json={"username": "testuser_pwd", "password": "secret123"},
+    )
+    token = login_res.json()["access_token"]
+
+    res = await client.put(
+        "/api/auth/profile",
+        json={"password": "abc123"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res.status_code == 400
 
 
 @pytest.mark.asyncio

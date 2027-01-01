@@ -3,12 +3,37 @@
 import asyncio
 import socket
 import pytest
+import httpx
 
 from app.routes.video.helpers import _validate_public_http_url
 from app.routes.admin.scraper import _friendly_scrape_error
 from config import settings
 
 ADMIN = "testuser_scraper_admin"
+
+
+def test_91pn_adapter_extracts_page_metadata_and_hls(monkeypatch):
+    from app.routes.video.helpers import _extract_91pn
+
+    html = """
+    <meta property="og:title" content="小仙女摇射三部曲 - 九色 91PORNY">
+    <meta property="og:image" content="https://int.jiuimg.com/thumb/316619.jpg">
+    <meta property="og:description" content="小仙女摇射三部曲 · 作者：qsxcgyyaaa · 来源：91 视频 · 时长 6:43">
+    <script>{"url":"https://cdn2.jiuse3.cloud/s/1/hls/316619/index.m3u8"}</script>
+    """
+
+    class FakeResponse:
+        text = html
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: FakeResponse())
+    result = _extract_91pn("https://91pn.com/v/7061cab4a57e41022c48")
+    assert result[0] == "小仙女摇射三部曲"
+    assert result[1] == "https://int.jiuimg.com/thumb/316619.jpg"
+    assert result[2] == 403
+    assert result[3].endswith("/index.m3u8")
+    assert result[5] is True
 
 
 # ── 单元测试：URL 公网校验 ──

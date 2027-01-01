@@ -1,8 +1,10 @@
 """播放进度上报/恢复 测试"""
 
+from datetime import datetime
+
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.database import AsyncSessionLocal
 from app.models import User, Video, WatchHistory
@@ -100,6 +102,178 @@ async def test_progress_resets_when_finished(client):
     # 正常进度不受影响
     res = await client.post(f"/api/video/progress/{vid}", json={"progress_seconds": 30}, headers=h)
     assert res.json()["progress_seconds"] == 30
+
+
+@pytest.mark.asyncio
+async def test_history_can_filter_unfinished_videos(client):
+    token = await _register_login(client, USER1)
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = await _user_id(USER1)
+    unfinished = await _make_video(user_id, duration=120)
+    finished = await _make_video(user_id, duration=120)
+
+    await client.post(
+        f"/api/video/progress/{unfinished}",
+        json={"progress_seconds": 30},
+        headers=headers,
+    )
+    await client.post(
+        f"/api/video/progress/{finished}",
+        json={"progress_seconds": 0},
+        headers=headers,
+    )
+
+    res = await client.get(
+        "/api/video/history",
+        params={"unfinished": "true"},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert [item["video"]["id"] for item in res.json()["history"]] == [unfinished]
+
+
+@pytest.mark.asyncio
+async def test_history_can_sort_by_playback_progress(client):
+    token = await _register_login(client, USER1)
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = await _user_id(USER1)
+    lower_progress = await _make_video(user_id, duration=120)
+    higher_progress = await _make_video(user_id, duration=120)
+    for video_id, progress in ((lower_progress, 25), (higher_progress, 70)):
+        await client.post(
+            f"/api/video/progress/{video_id}",
+            json={"progress_seconds": progress},
+            headers=headers,
+        )
+
+    res = await client.get(
+        "/api/video/history",
+        params={"sort_by": "progress_seconds", "sort_order": "desc"},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert [item["video"]["id"] for item in res.json()["history"]] == [
+        higher_progress,
+        lower_progress,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_can_filter_by_date_range(client):
+    token = await _register_login(client, USER1)
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = await _user_id(USER1)
+    video_ids = [
+        await _make_video(user_id, duration=120)
+        for _ in range(3)
+    ]
+    for video_id in video_ids:
+        await client.post(
+            f"/api/video/progress/{video_id}",
+            json={"progress_seconds": 30},
+            headers=headers,
+        )
+
+    timestamps = (
+        datetime(2026, 12, 31, 23, 59, 59),
+        datetime(2027, 1, 1, 12),
+        datetime(2027, 1, 2),
+    )
+    async with AsyncSessionLocal() as db:
+        for video_id, watched_at in zip(video_ids, timestamps):
+            await db.execute(
+                update(WatchHistory)
+                .where(
+                    WatchHistory.user_id == user_id,
+                    WatchHistory.video_id == video_id,
+                )
+                .values(watched_at=watched_at)
+            )
+        await db.commit()
+
+    res = await client.get(
+        "/api/video/history",
+        params={
+            "start_at": "2027-01-01T00:00:00+00:00",
+            "end_before": "2027-01-02T00:00:00+00:00",
+        },
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert [item["video"]["id"] for item in res.json()["history"]] == [video_ids[1]]
+
+    res = await client.get(
+        "/api/video/history",
+        params={
+            "start_at": "2027-01-02T00:00:00+00:00",
+            "end_before": "2027-01-01T00:00:00+00:00",
+        },
+        headers=headers,
+    )
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_remove_history_entry_only_affects_current_user(client):
+    token1 = await _register_login(client, USER1)
+    token2 = await _register_login(client, USER2)
+    headers1 = {"Authorization": f"Bearer {token1}"}
+    headers2 = {"Authorization": f"Bearer {token2}"}
+    video_id = await _make_video(await _user_id(USER1), duration=120)
+    await client.post(
+        f"/api/video/progress/{video_id}",
+        json={"progress_seconds": 30},
+        headers=headers1,
+    )
+
+    res = await client.delete(f"/api/video/history/{video_id}", headers=headers2)
+    assert res.status_code == 200, res.text
+    res = await client.get(f"/api/video/progress/{video_id}", headers=headers1)
+    assert res.json()["progress_seconds"] == 30
+
+    res = await client.delete(f"/api/video/history/{video_id}", headers=headers1)
+    assert res.status_code == 200, res.text
+    res = await client.get(f"/api/video/progress/{video_id}", headers=headers1)
+    assert res.json()["progress_seconds"] == 0
+    res = await client.get("/api/video/history", headers=headers1)
+    assert all(item["video"]["id"] != video_id for item in res.json()["history"])
+
+
+@pytest.mark.asyncio
+async def test_batch_remove_history_is_scoped_to_current_user(client):
+    token1 = await _register_login(client, USER1)
+    token2 = await _register_login(client, USER2)
+    headers1 = {"Authorization": f"Bearer {token1}"}
+    headers2 = {"Authorization": f"Bearer {token2}"}
+    user_id = await _user_id(USER1)
+    video_ids = [
+        await _make_video(user_id, duration=120),
+        await _make_video(user_id, duration=120),
+    ]
+    for video_id in video_ids:
+        await client.post(
+            f"/api/video/progress/{video_id}",
+            json={"progress_seconds": 30},
+            headers=headers1,
+        )
+
+    res = await client.post(
+        "/api/video/history/batch-delete",
+        json={"video_ids": video_ids},
+        headers=headers2,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["deleted_count"] == 0
+
+    res = await client.post(
+        "/api/video/history/batch-delete",
+        json={"video_ids": video_ids},
+        headers=headers1,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["deleted_count"] == 2
+    res = await client.get("/api/video/history", headers=headers1)
+    assert all(item["video"]["id"] not in video_ids for item in res.json()["history"])
 
 
 @pytest.mark.asyncio

@@ -71,6 +71,7 @@ async def get_optional_user(
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
         user_id = int(payload.get("sub"))
-        return await db.get(User, user_id)
-    except Exception:
+    except (JWTError, TypeError, ValueError):
         return None
+    user = await db.get(User, user_id)
+    return user if user and user.is_active else None

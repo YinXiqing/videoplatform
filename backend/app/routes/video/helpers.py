@@ -3,7 +3,7 @@
 import shutil
 import socket
 import re, asyncio, json, time, hashlib
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from app.logger import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
@@ -259,6 +259,122 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
         http_headers["Referer"] = url
 
     return title, cover_url, duration, video_url, http_headers, bool(m3u8), resolution
+
+
+def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]:
+    """91pn.com 页面适配器：页面内嵌公开 HLS 地址。"""
+    import html
+    import httpx
+
+    parsed = urlparse(url)
+    if parsed.hostname != "91pn.com" and not (parsed.hostname or "").endswith(".91pn.com"):
+        raise ValueError("不是 91pn.com 页面")
+
+    response = httpx.get(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "text/html,application/xhtml+xml",
+            "Referer": f"{parsed.scheme}://{parsed.netloc}/",
+        },
+        timeout=30,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    page = html.unescape(response.text).replace("\\/", "/").replace("\\\\", "")
+
+    def meta_content(property_name: str) -> str:
+        match = re.search(
+            rf'<meta[^>]+(?:property|name)=["\']{re.escape(property_name)}["\'][^>]+content=["\']([^"\']+)["\']',
+            page,
+            re.I,
+        )
+        if not match:
+            match = re.search(
+                rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(property_name)}["\']',
+                page,
+                re.I,
+            )
+        return match.group(1).strip() if match else ""
+
+    title = meta_content("og:title") or meta_content("twitter:title")
+    title = re.sub(r"\s*[-|]\s*(九色\s*)?91PORNY\s*$", "", title).strip() or "Untitled"
+    cover_url = meta_content("og:image")
+
+    duration = 0
+    duration_match = re.search(r"时长\s*(\d{1,2}):([0-5]\d)", page)
+    if not duration_match:
+        duration_match = re.search(r"时长[^<>]{0,20}(\d{1,2}):([0-5]\d)", page)
+    if duration_match:
+        duration = int(duration_match.group(1)) * 60 + int(duration_match.group(2))
+
+    m3u8_matches = re.findall(r'https://[^"\'<>\s\\\\]+\.m3u8(?:[^"\'<>\s\\\\]*)?', page)
+    video_url = m3u8_matches[0] if m3u8_matches else ""
+    if not video_url:
+        raise ValueError("页面未包含可识别的 HLS 地址")
+
+    headers = _sanitize_http_headers({
+        "Referer": url,
+        "User-Agent": "Mozilla/5.0",
+    })
+    return title, cover_url, duration, video_url, headers, True, None
+
+
+def _is_91pn_url(url: str) -> bool:
+    hostname = (urlparse(url).hostname or "").lower()
+    return hostname == "91pn.com" or hostname.endswith(".91pn.com")
+
+
+def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
+    """通用发现列表页面中的视频，不依赖特定网站规则。"""
+    import yt_dlp
+
+    limit = max(1, min(limit, 50))
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "noplaylist": False,
+        "playlistend": limit,
+        "socket_timeout": 20,
+    }
+    if settings.YT_PROXY:
+        ydl_opts["proxy"] = settings.YT_PROXY
+    if settings.YT_COOKIES_FILE:
+        ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    entries = info.get("entries") or []
+    if not entries and info.get("_type") != "playlist":
+        entries = [{**info, "webpage_url": info.get("webpage_url") or url}]
+
+    discovered = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        candidate = entry.get("webpage_url") or entry.get("url") or ""
+        if not candidate and entry.get("id"):
+            continue
+        candidate = urljoin(url, candidate)
+        if not candidate.startswith(("http://", "https://")):
+            continue
+        title = (entry.get("title") or "").strip() or "Untitled"
+        thumbnail = entry.get("thumbnail")
+        if not thumbnail and entry.get("thumbnails"):
+            thumbnail = entry["thumbnails"][0].get("url")
+        discovered.append({
+            "url": candidate,
+            "title": title,
+            "duration": int(entry.get("duration") or 0),
+            "thumbnail": thumbnail,
+        })
+        if len(discovered) >= limit:
+            break
+
+    list_title = (info.get("title") or "").strip()
+    return list_title or "视频列表", discovered
 
 
 # 入库/返回前端前只保留这几种请求头，剥离 Cookie/Authorization 等敏感信息
