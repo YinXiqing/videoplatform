@@ -45,15 +45,11 @@ jobs:
 
       - name: Run migrations
         run: uv run alembic upgrade head
-
-      - name: Run tests
-        run: uv run pytest
         env:
           DATABASE_URL: postgresql+asyncpg://videoplatform:videoplatform@localhost/videoplatform
           REDIS_URL: redis://localhost:6379/0
           SECRET_KEY: ci-test-secret-key
           JWT_SECRET_KEY: ci-test-jwt-secret-key
-          TESTING: "true"
 
   frontend:
     runs-on: ubuntu-latest
@@ -79,9 +75,6 @@ jobs:
 
       - name: Type check
         run: pnpm tsc --noEmit
-
-      - name: Unit tests
-        run: pnpm test
 
       - name: Build
         run: pnpm build

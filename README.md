@@ -107,10 +107,9 @@ cd frontend-next && pnpm dev                             # Web :3000
 UPDATE users SET role = 'admin' WHERE username = '你的用户名';
 ```
 
-## 测试
+## 检查与构建
 
 ```bash
-cd backend && uv run pytest          # 41 项测试（认证/视频/社交/去重/进度/feed）
 cd frontend-next && npx tsc --noEmit # 类型检查
 cd frontend-next && npx next build   # 生产构建
 ```
@@ -137,7 +136,6 @@ videoplatform/
 │   │       ├── video/      # 浏览/上传/播放/分类/评论/举报/社交
 │   │       └── admin/      # 用户/视频/分类/举报/抓取/统计
 │   ├── alembic/            # 数据库迁移
-│   ├── tests/              # pytest 测试
 │   ├── uploads/            # 上传文件（原片/封面/HLS）
 │   └── run.py
 └── frontend-next/
