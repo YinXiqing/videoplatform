@@ -275,54 +275,28 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
     return title, cover_url, duration, video_url, http_headers, bool(m3u8), resolution
 
 
-def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]:
-    """91pn.com 页面适配器：页面内嵌公开 HLS 地址。"""
-    import html
+def _parse_91porn_strencode_page(page: str, url: str):
+    """老 91porn.com 模板：strencode2 内嵌播放器 + h4 标题 + poster 封面。"""
+    m = re.search(r'strencode2\("([^"]+)"\)', page)
+    if not m:
+        raise ValueError("页面未包含可识别的视频地址")
+    decoded = unquote(m.group(1))
+    vm = re.search(r"src=['\"]([^'\"]+)['\"]", decoded)
+    if not vm:
+        raise ValueError("页面未包含可识别的视频地址")
+    video_url = vm.group(1)
+    title_m = re.search(r"<h4[^>]*class=\"login_register_header\"[^>]*>\s*(.*?)\s*</h4>", page, re.S)
+    title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else "Untitled"
+    cover_m = re.search(r'poster="([^"]+)"', page)
+    cover_url = cover_m.group(1) if cover_m else ""
+    dur_m = re.search(r"var\s+videoDuration\s*=\s*(\d+)", page)
+    duration = int(dur_m.group(1)) if dur_m else 0
+    headers = _sanitize_http_headers({"Referer": url, "User-Agent": "Mozilla/5.0"})
+    return title, cover_url, duration, video_url, headers, False, None
 
-    parsed = urlparse(url)
-    hostname = (parsed.hostname or "").lower()
-    if "91porn" in hostname:
-        page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
-            url,
-            max_bytes=5 * 1024 * 1024,
-            max_redirects=5,
-            timeout_seconds=30,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html", "Referer": url},
-        ))
-        page = page_bytes.decode("utf-8", errors="replace")
-        m = re.search(r'strencode2\("([^"]+)"\)', page)
-        if not m:
-            raise ValueError("页面未包含可识别的视频地址")
-        decoded = unquote(m.group(1))
-        vm = re.search(r"src=['\"]([^'\"]+)['\"]", decoded)
-        if not vm:
-            raise ValueError("页面未包含可识别的视频地址")
-        video_url = vm.group(1)
-        title_m = re.search(r"<h4[^>]*class=\"login_register_header\"[^>]*>\s*(.*?)\s*</h4>", page, re.S)
-        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else "Untitled"
-        cover_m = re.search(r'poster="([^"]+)"', page)
-        cover_url = cover_m.group(1) if cover_m else ""
-        dur_m = re.search(r"var\s+videoDuration\s*=\s*(\d+)", page)
-        duration = int(dur_m.group(1)) if dur_m else 0
-        headers = _sanitize_http_headers({"Referer": url, "User-Agent": "Mozilla/5.0"})
-        return title, cover_url, duration, video_url, headers, False, None
 
-    if "91pn" not in hostname:
-        raise ValueError("不是 91pn 页面")
-
-    page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
-        url,
-        max_bytes=5 * 1024 * 1024,
-        max_redirects=5,
-        timeout_seconds=30,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "text/html,application/xhtml+xml",
-            "Referer": f"{parsed.scheme}://{parsed.netloc}/",
-        },
-    ))
-    page = html.unescape(page_bytes.decode("utf-8", errors="replace")).replace("\\/", "/").replace("\\\\", "")
-
+def _parse_91pn_meta_page(page: str, url: str):
+    """新 91pn.com/91porny.com 模板：og 元信息 + 页面内嵌 m3u8 地址。"""
     def meta_content(property_name: str) -> str:
         match = re.search(
             rf'<meta[^>]+(?:property|name)=["\']{re.escape(property_name)}["\'][^>]+content=["\']([^"\']+)["\']',
@@ -340,6 +314,9 @@ def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
     title = meta_content("og:title") or meta_content("twitter:title")
     title = re.sub(r"\s*[-|]\s*(九色\s*)?91PORNY\s*$", "", title).strip() or "Untitled"
     cover_url = meta_content("og:image")
+    if not cover_url:
+        cover_m = re.search(r'poster="([^"]+)"', page)
+        cover_url = cover_m.group(1) if cover_m else ""
 
     duration = 0
     duration_match = re.search(r"时长\s*(\d{1,2}):([0-5]\d)", page)
@@ -360,6 +337,38 @@ def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
     return title, cover_url, duration, video_url, headers, True, None
 
 
+def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]:
+    """91pn/91porn 系页面适配器，兼容两套模板：
+
+    - 老 91porn.com 模板：strencode2 内嵌播放器（优先尝试）
+    - 新 91pn.com/91porny.com 模板：og 元信息 + 页面内嵌 m3u8（回退）
+    """
+    import html
+
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    if "91pn" not in hostname and "91porn" not in hostname:
+        raise ValueError("不是 91pn 页面")
+
+    page_bytes = _fetch_scrape_page(url, {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": f"{parsed.scheme}://{parsed.netloc}/",
+    })
+    page = page_bytes.decode("utf-8", errors="replace")
+
+    if "91porn" in hostname:
+        try:
+            return _parse_91porn_strencode_page(page, url)
+        except ValueError as e:
+            # 站点模板已更新（如 91porny.com 新模板）：回退到 meta/m3u8 解析
+            logger.info("scrape_91porn_strencode_template_miss",
+                        url=url[:120], error=str(e))
+
+    unescaped = html.unescape(page).replace("\\/", "/").replace("\\\\", "")
+    return _parse_91pn_meta_page(unescaped, url)
+
+
 def _is_91pn_url(url: str) -> bool:
     hostname = (urlparse(url).hostname or "").lower()
     return "91pn" in hostname or "91porn" in hostname
@@ -375,6 +384,110 @@ def _yt_dlp_proxy() -> str | None:
     否则不设该键，让 yt-dlp 走系统代理。
     """
     return settings.YT_PROXY or None
+
+
+def _scraper_proxy() -> str | None:
+    """页面抓取（_fetch_public_bytes / curl_cffi）使用的出口代理：仅显式配置
+    SCRAPER_EGRESS_PROXY 时生效。直连不可达的站点（如被墙的源站）需配置它才能抓取。"""
+    return settings.YT_PROXY or None
+
+
+_ANTI_BOT_HINT = "该网站启用了反爬保护（Cloudflare 人机验证），本工具不支持绕过，请更换视频来源"
+
+
+def _fetch_page_curl_cffi(url: str, headers: dict[str, str]) -> bytes | None:
+    """curl_cffi Chrome 指纹模拟抓页（可过多数 Cloudflare 基础验证）。
+
+    手动跟随重定向并逐跳公网校验；返回 None 表示失败（调用方回退/报错）。
+    注意：curl_cffi 自行解析 DNS（无法 pin），SSRF 校验为请求前快照校验，
+    与 _fetch_public_bytes 走代理路径的取舍相同。
+    """
+    try:
+        from curl_cffi import requests as cfreq
+    except ImportError:
+        return None
+    current = url
+    for _hop in range(6):  # 与 _fetch_public_bytes 一致：最多 5 次跳转
+        try:
+            parsed = urlparse(current)
+        except ValueError:
+            return None
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        if not _sync_host_is_public(parsed.hostname):
+            raise ValueError("目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）")
+        try:
+            # UA 交给 impersonate 的 Chrome 指纹，保留适配器的 Referer/Accept
+            cf_headers = {k: v for k, v in (headers or {}).items()
+                          if k.lower() != "user-agent"}
+            resp = cfreq.get(
+                current,
+                impersonate="chrome",
+                proxy=_scraper_proxy() or None,
+                timeout=30,
+                allow_redirects=False,
+                headers=cf_headers,
+            )
+        except Exception as e:
+            logger.warning("scrape_page_cf_failed",
+                           url=current[:120], error=str(e)[:200])
+            return None
+        if 300 <= resp.status_code < 400:
+            location = resp.headers.get("Location") or resp.headers.get("location")
+            if not location:
+                return None
+            nxt = urljoin(current, location)
+            if parsed.scheme == "https" and urlparse(nxt).scheme != "https":
+                return None
+            current = nxt
+            continue
+        if resp.status_code >= 400:
+            return None
+        body = resp.content
+        if len(body) > 5 * 1024 * 1024:
+            return None
+        return body
+    return None
+
+
+def _fetch_scrape_page(url: str, headers: dict[str, str]) -> bytes:
+    """适配器共用页面抓取。
+
+    流程：aiohttp（pin resolver + 显式出口代理）→ 失败或遇 Cloudflare 验证时
+    用 curl_cffi Chrome 指纹模拟重试 → 仍遇验证页则抛可操作错误
+    （与 _friendly_scrape_error 的文案联动）。
+    """
+    aio_err: Exception | None = None
+    body: bytes | None = None
+    try:
+        body, _ct, _final = asyncio.run(_fetch_public_bytes(
+            url,
+            max_bytes=5 * 1024 * 1024,
+            max_redirects=5,
+            timeout_seconds=30,
+            headers=headers,
+            proxy=_scraper_proxy(),
+        ))
+    except Exception as e:
+        aio_err = e
+        logger.info("scrape_page_aiohttp_failed_try_cf",
+                    url=url[:120], error=str(e)[:200])
+    if body is not None and not _is_cloudflare_challenge(
+            body.decode("utf-8", errors="replace")):
+        return body
+
+    cf_body = _fetch_page_curl_cffi(url, headers)
+    if cf_body is not None:
+        cf_text = cf_body.decode("utf-8", errors="replace")
+        if _is_cloudflare_challenge(cf_text):
+            raise RuntimeError(_ANTI_BOT_HINT)
+        return cf_body
+    if body is not None:
+        # aiohttp 拿到的是 Cloudflare 验证页正文
+        raise RuntimeError(_ANTI_BOT_HINT)
+    raise aio_err or RuntimeError("页面抓取失败")
 
 
 def _is_non_transient_network_error(err: Exception) -> bool:
@@ -442,18 +555,12 @@ def _extract_hsex(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
 
     # 2) 回退：抓取页面 HTML，解析 m3u8/mp4 或 <video><source>
     parsed = urlparse(url)
-    page_bytes, _, _ = asyncio.run(_fetch_public_bytes(
-        url,
-        max_bytes=5 * 1024 * 1024,
-        max_redirects=5,
-        timeout_seconds=30,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "Chrome/139.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml",
-            "Referer": url,
-        },
-    ))
+    page_bytes = _fetch_scrape_page(url, {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "Chrome/139.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": url,
+    })
     page = page_bytes.decode("utf-8", errors="replace").replace("\\/", "/").replace("\\\\", "")
 
     def meta_content(property_name: str) -> str:
@@ -660,6 +767,13 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
         return None
 
 
+def _is_cloudflare_challenge(text: str) -> bool:
+    """识别 Cloudflare 人机验证页（Just a moment... / 挑战页）"""
+    low = text[:4096].lower()
+    return ("just a moment" in low
+            or ("challenge" in low and ("cloudflare" in low or "__cf" in low)))
+
+
 async def _fetch_public_bytes(
     url: str,
     *,
@@ -667,8 +781,14 @@ async def _fetch_public_bytes(
     max_redirects: int = 5,
     timeout_seconds: int = 30,
     headers: dict[str, str] | None = None,
+    proxy: str | None = None,
 ) -> tuple[bytes, str, str]:
-    """Fetch a bounded response while validating and pinning every redirect hop."""
+    """Fetch a bounded response while validating and pinning every redirect hop.
+
+    proxy: 可选的出口代理地址（如 SCRAPER_EGRESS_PROXY）。直连时用 pinned resolver
+    防 DNS 重绑定；走代理时目标 DNS 由代理解析（pin 无法生效），
+    但仍逐跳做公网校验 —— 代理是运维显式配置的可信出口，接受此权衡。
+    """
     current_url = url
     for redirect_count in range(max_redirects + 1):
         try:
@@ -683,18 +803,26 @@ async def _fetch_public_bytes(
         if not addresses:
             raise ValueError("目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）")
 
-        resolver = _PinnedResolver(parsed.hostname, addresses)
-        connector = aiohttp.TCPConnector(
-            resolver=resolver,
-            use_dns_cache=False,
-            ssl=True,
-        )
+        if proxy:
+            # 走代理：本地不解析目标 DNS，用默认 connector（自定义 resolver 会被
+            # aiohttp 用于代理主机导致异常）
+            connector = aiohttp.TCPConnector(use_dns_cache=False, ssl=True)
+            session_kwargs = {"proxy": proxy}
+        else:
+            resolver = _PinnedResolver(parsed.hostname, addresses)
+            connector = aiohttp.TCPConnector(
+                resolver=resolver,
+                use_dns_cache=False,
+                ssl=True,
+            )
+            session_kwargs = {}
         async with aiohttp.ClientSession(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=timeout_seconds),
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             },
+            **session_kwargs,
         ) as session:
             async with session.get(
                 current_url,
@@ -761,6 +889,7 @@ async def _cache_remote_cover(cover_url: str, referer: str) -> str:
             max_bytes=settings.MAX_COVER_SIZE,
             timeout_seconds=15,
             headers={"Referer": referer},
+            proxy=_scraper_proxy(),
         )
         if not content_type.startswith("image/"):
             logger.warning("remote_cover_bad_content_type", url=cover_url[:200],

@@ -40,6 +40,96 @@ def test_91pn_adapter_extracts_page_metadata_and_hls(monkeypatch):
     assert result[5] is True
 
 
+def test_91porn_strencode_template_still_works(monkeypatch):
+    """老 91porn.com 模板（strencode2）应优先解析，不受新模板回退影响"""
+    from app.routes.video import helpers
+
+    html = """
+    <h4 class="login_register_header">老模板标题</h4>
+    <video poster="https://img.example/c.jpg"></video>
+    <script>strencode2("%3Ciframe%20src%3D%22https%3A%2F%2Fcdn.example%2Fv.mp4%22%3E")</script>
+    <script>var videoDuration = 125;</script>
+    """
+
+    async def fake_fetch(_url, **_kwargs):
+        return html.encode(), "text/html", _url
+
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    result = helpers._extract_91pn("https://91porn.com/viewvideo.php?videoid=abc")
+    assert result[0] == "老模板标题"
+    assert result[1] == "https://img.example/c.jpg"
+    assert result[2] == 125
+    assert result[3] == "https://cdn.example/v.mp4"
+    assert result[5] is False  # 老模板为直链，非 m3u8
+
+
+def test_91porny_new_template_falls_back_to_meta_parse(monkeypatch):
+    """91porny.com 新模板（无 strencode2）：应回退到 og 元信息 + m3u8 解析"""
+    from app.routes.video import helpers
+
+    html = """
+    <html><head>
+      <meta property="og:title" content="07雪白大一小母狗">
+      <meta property="og:image" content="https://int.ucloud166.xyz/thumb/1163822.jpg">
+    </head><body>
+      <video poster="https://int.ucloud166.xyz/thumb/1163822.jpg"
+             src="https://cdn2.jiuse3.cloud/s/1798934400/EJztQ91vuL7GfULLyg3XPA/hls/1163822/index.m3u8"></video>
+    </body></html>
+    """
+
+    async def fake_fetch(_url, **_kwargs):
+        return html.encode(), "text/html", _url
+
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    result = helpers._extract_91pn("https://91porny.com/video/view/29ef68f708dd4589160a")
+    assert result[0] == "07雪白大一小母狗"
+    assert result[1].endswith("/thumb/1163822.jpg")
+    assert result[3].endswith("/index.m3u8")
+    assert result[5] is True
+
+
+def test_cloudflare_challenge_falls_back_to_curl_cffi(monkeypatch):
+    """aiohttp 请求失败（直连超时/被墙）→ curl_cffi 指纹模拟成功拿到真实页面"""
+    from app.routes.video import helpers
+
+    real_html = """
+    <html><head><meta property="og:title" content="CF后真实标题">
+    <meta property="og:image" content="https://img.example/c.jpg"></head>
+    <body><script>{"url":"https://cdn.example/hls/1/index.m3u8"}</script></body></html>
+    """.encode()
+
+    async def fake_fetch(_url, **_kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    monkeypatch.setattr(helpers, "_fetch_page_curl_cffi",
+                        lambda _u, _h: real_html)
+
+    result = helpers._extract_91pn("https://91porny.com/video/view/xxx")
+    assert result[0] == "CF后真实标题"
+    assert result[5] is True
+
+
+def test_cloudflare_challenge_raises_actionable_error(monkeypatch):
+    """aiohttp 拿到 Cloudflare 验证页、curl_cffi 也失败 → 抛可操作的反爬错误"""
+    from app.routes.video import helpers
+
+    challenge_html = (
+        b"<html><head><title>Just a moment...</title></head>"
+        b"<body>__cf_chl_opt chl_api</body></html>"
+    )
+
+    async def fake_fetch(_url, **_kwargs):
+        return challenge_html, "text/html", _url
+
+    monkeypatch.setattr(helpers, "_fetch_public_bytes", fake_fetch)
+    monkeypatch.setattr(helpers, "_fetch_page_curl_cffi", lambda _u, _h: None)
+
+    with pytest.raises(RuntimeError) as ei:
+        helpers._extract_91pn("https://91porny.com/video/view/xxx")
+    assert "反爬保护" in str(ei.value)
+
+
 # ── 单元测试：URL 公网校验 ──
 
 

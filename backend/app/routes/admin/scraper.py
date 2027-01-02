@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
     paginate, SCRAPE_FORMAT,
-    _is_91pn_url, _is_hsex_url, _yt_dlp_proxy,
+    _is_91pn_url, _is_hsex_url, _yt_dlp_proxy, _scraper_proxy,
     _extract_source, _extract_source_with_retry,
     _is_non_transient_network_error, _sync_host_is_public,
     _validate_public_http_url, _fetch_public_bytes,
@@ -58,7 +58,7 @@ def _friendly_scrape_error(e: Exception) -> str:
     """把 yt-dlp 的原始异常转成面向用户的中文提示（保留原始信息供排查）。"""
     msg = str(e)
     low = msg.lower()
-    if "scraper_egress_proxy" in low:
+    if "scraper_egress_proxy" in low or "反爬" in msg:
         return msg
     if "cloudflare" in low or ("403" in msg and ("anti" in low or "bot" in low)):
         return "该网站启用了反爬保护（如 Cloudflare 人机验证），本工具不支持绕过，请更换视频来源"
@@ -90,6 +90,7 @@ async def _download_cover(scraped_id: int, cover_url: str, source_url: str) -> s
             max_bytes=10 * 1024 * 1024,
             max_redirects=5,
             headers={"Referer": source_url or cover_url},
+            proxy=_scraper_proxy(),
         )
         if not content_type.startswith("image/"):
             logger.warning("download_cover_bad_content_type",

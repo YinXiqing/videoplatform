@@ -15,6 +15,7 @@ dependencies = [
     "pydantic-settings==2.9.1",
     "aiohttp==3.11.18",
     "aiofiles==24.1.0",
+    "curl-cffi==0.18.0",
     "python-multipart==0.0.20",
     "yt-dlp==2026.3.17",
     "cachetools>=7.0",
