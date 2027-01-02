@@ -756,3 +756,49 @@ def test_ytdlp_extract_passes_proxy_none_when_unconfigured(monkeypatch):
     helpers._ydlp_extract("https://example.com/video/1", "", None)
     # 关键：未配置代理时显式 proxy=""（yt-dlp 映射 __noproxy__ 直连，不回退 env 代理）
     assert captured.get("proxy", "MISSING") == ""
+
+
+# ── 下载重试 ──
+
+def test_download_ytdlp_retries_then_succeeds(monkeypatch, tmp_path):
+    import yt_dlp
+    from app.routes.admin import scraper as S
+
+    calls = {"n": 0}
+
+    class FakeYDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def download(self, urls):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise Exception("proxy dropped")
+            (tmp_path / "v.mp4").write_bytes(b"fakevideo")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(S, "_DOWNLOAD_RETRIES", 5)
+    out = S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
+    assert calls["n"] == 3
+    assert out.exists() and out.stat().st_size > 0
+
+
+def test_download_ytdlp_exhausts_retries(monkeypatch, tmp_path):
+    import yt_dlp
+    from app.routes.admin import scraper as S
+
+    calls = {"n": 0}
+
+    class FakeYDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def download(self, urls):
+            calls["n"] += 1
+            raise Exception("always fail")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(S, "_DOWNLOAD_RETRIES", 3)
+    with pytest.raises(Exception):
+        S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
+    assert calls["n"] == 3

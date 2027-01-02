@@ -1,6 +1,7 @@
 """管理后台：抓取、下载、导入、代理"""
 
-import uuid, asyncio, json, shutil
+import uuid, asyncio, json, shutil, time
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
@@ -427,6 +428,38 @@ async def _run_download(scraped_id: int, source_url: str):
             await db.commit()
 
 
+_DOWNLOAD_RETRIES = 3
+
+
+def _download_ytdlp(download_url: str, mp4_path: Path, ydl_opts: dict,
+                    max_download_size: int):
+    """执行 yt-dlp 下载（可重试）。返回最终落地文件路径。"""
+    import yt_dlp
+
+    last_err: Exception | None = None
+    for attempt in range(1, _DOWNLOAD_RETRIES + 1):
+        # 每次重试前清理残留文件，避免 yt-dlp 复用/合并旧文件
+        if mp4_path.exists():
+            mp4_path.unlink(missing_ok=True)
+        opts = dict(ydl_opts)
+        opts["retries"] = 3  # yt-dlp 内部重试分片
+        opts["fragment_retries"] = 3
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([download_url])
+            if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                return mp4_path
+            last_err = RuntimeError("下载完成但文件不存在/为空")
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            logger.warning("scraper_download_attempt_failed",
+                          attempt=attempt, of=_DOWNLOAD_RETRIES, error=str(e)[:500])
+        if attempt < _DOWNLOAD_RETRIES:
+            time.sleep(2 * attempt)
+    raise last_err or RuntimeError("下载失败")
+
+
+
 async def _do_download(scraped_id: int, source_url: str):
     from app.database import AsyncSessionLocal
     from app.models import ScrapeAttempt
@@ -534,14 +567,9 @@ async def _do_download(scraped_id: int, source_url: str):
         if settings.YT_COOKIES_FILE:
             ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
-        def _download():
-            import yt_dlp
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([download_url])
-
-        await loop.run_in_executor(None, _download)
-        if not mp4_path.is_file():
-            raise RuntimeError("下载完成但文件不存在")
+        await loop.run_in_executor(
+            None, _download_ytdlp, download_url, mp4_path, ydl_opts, max_download_size,
+        )
         if mp4_path.stat().st_size > max_download_size:
             raise ScrapeDownloadTooLarge("下载超过允许的最大文件大小")
         await set_state(80)
