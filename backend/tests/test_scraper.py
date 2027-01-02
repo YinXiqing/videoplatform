@@ -712,3 +712,47 @@ async def test_scrape_routes_hsex_to_adapter(client, monkeypatch):
     # 关键：hsex 必须走 _extract_hsex，而不是 yt-dlp
     assert called.get("url") == hsex_url, called
     assert res.status_code in (200, 500)  # 500 也说明已进入适配器（下游 CDN 无效）
+
+
+# ── 直连：未配置代理时不回退 env 代理、yt-dlp 显式 proxy=None ──
+
+def test_yt_proxy_only_uses_explicit_scrper_proxy(monkeypatch):
+    from config import settings
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
+    assert settings.YT_PROXY is None  # 未配置 -> None（直连），不再用 env 代理
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "http://proxy:3128")
+    assert settings.YT_PROXY == "http://proxy:3128"
+
+
+def test_ytdlp_extract_passes_proxy_none_when_unconfigured(monkeypatch):
+    """YT_PROXY 未配置时，yt-dlp 应显式 proxy=None（避免回退 env 代理）。"""
+    import asyncio
+    from app.routes.video import helpers
+
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            captured.update(opts)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download=False):
+            return {
+                "title": "t", "duration": 10,
+                "formats": [{"url": "https://cdn/x.mp4", "ext": "mp4",
+                             "vcodec": "avc1", "http_headers": {}},
+                            {"url": "https://cdn/x.m3u8", "ext": "m3u8",
+                             "protocol": "m3u8", "vcodec": "avc1",
+                             "http_headers": {}}],
+            }
+
+    monkeypatch.setattr(helpers, "_require_scraper_egress_proxy", lambda: None)
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
+
+    helpers._ydlp_extract("https://example.com/video/1", "", None)
+    # 关键：未配置代理时显式 proxy=None（不会回退 env）
+    assert captured.get("proxy", "MISSING") is None

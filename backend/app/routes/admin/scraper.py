@@ -529,8 +529,8 @@ async def _do_download(scraped_id: int, source_url: str):
             "socket_timeout": 30,
             "progress_hooks": [progress_hook],
         }
-        if settings.YT_PROXY:
-            ydl_opts["proxy"] = settings.YT_PROXY
+        # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
+        ydl_opts["proxy"] = settings.YT_PROXY
         if settings.YT_COOKIES_FILE:
             ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 

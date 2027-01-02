@@ -251,8 +251,8 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
         ydl_opts["format"] = format_str
     if extractor_args:
         ydl_opts["extractor_args"] = extractor_args
-    if settings.YT_PROXY:
-        ydl_opts["proxy"] = settings.YT_PROXY
+    # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
+    ydl_opts["proxy"] = settings.YT_PROXY
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
@@ -485,8 +485,8 @@ def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
         "playlistend": limit,
         "socket_timeout": 20,
     }
-    if settings.YT_PROXY:
-        ydl_opts["proxy"] = settings.YT_PROXY
+    # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
+    ydl_opts["proxy"] = settings.YT_PROXY
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
