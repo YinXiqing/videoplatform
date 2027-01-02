@@ -251,8 +251,8 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
         ydl_opts["format"] = format_str
     if extractor_args:
         ydl_opts["extractor_args"] = extractor_args
-    # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
-    ydl_opts["proxy"] = settings.YT_PROXY
+    # 显式传 proxy（None/未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
+    ydl_opts["proxy"] = _yt_dlp_proxy()
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
@@ -389,6 +389,17 @@ def _is_91pn_url(url: str) -> bool:
     return "91pn" in hostname or "91porn" in hostname
 
 
+def _yt_dlp_proxy() -> str:
+    """yt-dlp 的 proxy 参数：未配置抓取代理时返回 ""（yt-dlp 映射为 __noproxy__ 直连）。
+
+    必须显式传 ""（而不是 None）：None 会让 yt-dlp 回退读取 HTTPS/HTTP_PROXY 环境变量，
+    导致误用环境代理。
+    """
+    return settings.YT_PROXY or ""
+    hostname = (urlparse(url).hostname or "").lower()
+    return "91pn" in hostname or "91porn" in hostname
+
+
 def _is_hsex_url(url: str) -> bool:
     hostname = (urlparse(url).hostname or "").lower()
     return "hsex.icu" in hostname or hostname.endswith(".hsex.icu")
@@ -485,8 +496,8 @@ def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
         "playlistend": limit,
         "socket_timeout": 20,
     }
-    # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
-    ydl_opts["proxy"] = settings.YT_PROXY
+    # 显式传 proxy（None/未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
+    ydl_opts["proxy"] = _yt_dlp_proxy()
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
     _get_session, paginate, _ydlp_extract, _ydlp_discover,
-    _extract_91pn, _is_91pn_url, _extract_hsex, _is_hsex_url,
+    _extract_91pn, _is_91pn_url, _extract_hsex, _is_hsex_url, _yt_dlp_proxy,
     _validate_public_http_url, _fetch_public_bytes,
     ScraperEgressPolicyError, _require_scraper_egress_proxy,
 )
@@ -529,8 +529,8 @@ async def _do_download(scraped_id: int, source_url: str):
             "socket_timeout": 30,
             "progress_hooks": [progress_hook],
         }
-        # 显式传 proxy（None 则直连，覆盖环境 HTTPS/HTTP_PROXY 的回退）
-        ydl_opts["proxy"] = settings.YT_PROXY
+        # 显式传 proxy（未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
+        ydl_opts["proxy"] = _yt_dlp_proxy()
         if settings.YT_COOKIES_FILE:
             ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 

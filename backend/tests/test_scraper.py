@@ -754,5 +754,5 @@ def test_ytdlp_extract_passes_proxy_none_when_unconfigured(monkeypatch):
     monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
 
     helpers._ydlp_extract("https://example.com/video/1", "", None)
-    # 关键：未配置代理时显式 proxy=None（不会回退 env）
-    assert captured.get("proxy", "MISSING") is None
+    # 关键：未配置代理时显式 proxy=""（yt-dlp 映射 __noproxy__ 直连，不回退 env 代理）
+    assert captured.get("proxy", "MISSING") == ""
