@@ -27,9 +27,11 @@ logs/
 backend/uploads/
 
 # Node.js
+node_modules/
 frontend-next/node_modules/
 frontend-next/.next/
 frontend-next/.pnpm-debug.log*
+backend/node_modules/
 backend/.next/
 
 # 系统文件
