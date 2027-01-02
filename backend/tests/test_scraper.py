@@ -802,3 +802,48 @@ def test_download_ytdlp_exhausts_retries(monkeypatch, tmp_path):
     with pytest.raises(Exception):
         S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
     assert calls["n"] == 3
+
+
+def test_download_ytdlp_no_retry_on_hard_network_unreachable(monkeypatch, tmp_path):
+    import yt_dlp
+    from app.routes.admin import scraper as S
+
+    calls = {"n": 0}
+
+    class FakeYDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def download(self, urls):
+            calls["n"] += 1
+            raise Exception("Unable to download webpage: ... [Errno 101] Network is unreachable")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(S, "_DOWNLOAD_RETRIES", 3)
+    with pytest.raises(Exception) as ei:
+        S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
+    assert calls["n"] == 1, "hard network error should not retry"
+    assert "Network is unreachable" in str(ei.value)
+
+
+def test_download_ytdlp_retries_on_transient_error(monkeypatch, tmp_path):
+    import yt_dlp
+    from app.routes.admin import scraper as S
+
+    calls = {"n": 0}
+
+    class FakeYDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def download(self, urls):
+            calls["n"] += 1
+            if calls["n"] < 2:
+                raise Exception("RemoteDisconnected: connection reset")  # transient
+            (tmp_path / "v.mp4").write_bytes(b"ok")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(S, "_DOWNLOAD_RETRIES", 3)
+    out = S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
+    assert calls["n"] == 2
+    assert out.exists()

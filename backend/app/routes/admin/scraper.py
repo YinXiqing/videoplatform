@@ -431,9 +431,28 @@ async def _run_download(scraped_id: int, source_url: str):
 _DOWNLOAD_RETRIES = 3
 
 
+def _is_non_transient_network_error(err: Exception) -> bool:
+    """硬性网络不可达（非 transient）：不重试，避免无意义重试。
+
+    例如 Errno 101 Network is unreachable / 无法解析主机等，往往是主机无出网/需代理，
+    立即失败并给出可操作提示更清楚。
+    """
+    msg = str(err).lower()
+    if "network is unreachable" in msg or "nodename nor servname" in msg \
+            or "name or service not known" in msg or "temporary failure in name resolution" in msg:
+        return True
+    # yt-dlp 包裹的 DownloadError 需要看内部原因
+    cause = getattr(err, "msg", None) or str(getattr(err, "cause", ""))
+    blob = f"{msg} {cause}".lower()
+    if "network is unreachable" in blob or "nodename nor servname" in blob \
+            or "name or service not known" in blob or "temporary failure in name resolution" in blob:
+        return True
+    return False
+
+
 def _download_ytdlp(download_url: str, mp4_path: Path, ydl_opts: dict,
                     max_download_size: int):
-    """执行 yt-dlp 下载（可重试）。返回最终落地文件路径。"""
+    """执行 yt-dlp 下载（可重试，transient 错误重试；硬性不可达立即失败）。返回落地路径。"""
     import yt_dlp
 
     last_err: Exception | None = None
@@ -452,8 +471,16 @@ def _download_ytdlp(download_url: str, mp4_path: Path, ydl_opts: dict,
             last_err = RuntimeError("下载完成但文件不存在/为空")
         except Exception as e:  # noqa: BLE001
             last_err = e
+            if _is_non_transient_network_error(e):
+                # 无出网/需代理等硬性网络错误：不重试，给出可操作提示
+                logger.error(
+                    "scraper_download_fatal_network",
+                    attempt=attempt, error=str(e)[:500],
+                    hint="主机无直接出网或目标不可达；如应经代理请配置 SCRAPER_EGRESS_PROXY",
+                )
+                raise e
             logger.warning("scraper_download_attempt_failed",
-                          attempt=attempt, of=_DOWNLOAD_RETRIES, error=str(e)[:500])
+                           attempt=attempt, of=_DOWNLOAD_RETRIES, error=str(e)[:500])
         if attempt < _DOWNLOAD_RETRIES:
             time.sleep(2 * attempt)
     raise last_err or RuntimeError("下载失败")
