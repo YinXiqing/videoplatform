@@ -508,60 +508,6 @@ def _extract_hsex(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
     return title, cover_url, duration, video_url, headers, is_m3u8, None
 
 
-def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
-    """通用发现列表页面中的视频，不依赖特定网站规则。"""
-    import yt_dlp
-
-    limit = max(1, min(limit, 50))
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": "in_playlist",
-        "noplaylist": False,
-        "playlistend": limit,
-        "socket_timeout": 20,
-    }
-    # 配置了显式出站代理时才覆盖；未配置则不设该键，让 yt-dlp 读取系统环境变量
-    _proxy = _yt_dlp_proxy()
-    if _proxy:
-        ydl_opts["proxy"] = _proxy
-    if settings.YT_COOKIES_FILE:
-        ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    entries = info.get("entries") or []
-    if not entries and info.get("_type") != "playlist":
-        entries = [{**info, "webpage_url": info.get("webpage_url") or url}]
-
-    discovered = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        candidate = entry.get("webpage_url") or entry.get("url") or ""
-        if not candidate and entry.get("id"):
-            continue
-        candidate = urljoin(url, candidate)
-        if not candidate.startswith(("http://", "https://")):
-            continue
-        title = (entry.get("title") or "").strip() or "Untitled"
-        thumbnail = entry.get("thumbnail")
-        if not thumbnail and entry.get("thumbnails"):
-            thumbnail = entry["thumbnails"][0].get("url")
-        discovered.append({
-            "url": candidate,
-            "title": title,
-            "duration": int(entry.get("duration") or 0),
-            "thumbnail": thumbnail,
-        })
-        if len(discovered) >= limit:
-            break
-
-    list_title = (info.get("title") or "").strip()
-    return list_title or "视频列表", discovered
-
-
 # 入库/返回前端前只保留这几种请求头，剥离 Cookie/Authorization 等敏感信息
 _SAFE_HEADER_KEYS = {"referer", "user-agent", "origin"}
 

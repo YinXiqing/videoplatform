@@ -5,7 +5,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
-    paginate, _ydlp_discover, SCRAPE_FORMAT,
+    paginate, SCRAPE_FORMAT,
     _is_91pn_url, _is_hsex_url, _yt_dlp_proxy,
     _extract_source, _extract_source_with_retry,
     _is_non_transient_network_error, _sync_host_is_public,
@@ -120,11 +120,6 @@ class ScrapeIn(BaseModel):
     url: str
 
 
-class DiscoverIn(BaseModel):
-    url: str
-    limit: int = 50
-
-
 async def _sanitize_extracted_urls(video_url: str, cover_url: str) -> tuple[str, str, str | None]:
     """校验提取出的媒体/封面地址为公网 URL（SSRF 防护），返回 (video_url, cover_url, error)。
 
@@ -141,28 +136,6 @@ async def _sanitize_extracted_urls(video_url: str, cover_url: str) -> tuple[str,
                            cover_url=cover_url[:200], reason=cover_reason)
             cover_url = ""
     return video_url, cover_url, None
-
-
-@router.post("/scrape/discover")
-async def discover_scrape_list(data: DiscoverIn, _: User = Depends(require_admin)):
-    url = data.url.strip()
-    ok, reason = await _validate_public_http_url(url)
-    if not ok:
-        raise HTTPException(400, reason)
-
-    loop = asyncio.get_running_loop()
-    try:
-        title, entries = await loop.run_in_executor(None, _ydlp_discover, url, data.limit)
-    except Exception as e:
-        raise HTTPException(500, _friendly_scrape_error(e))
-
-    safe_entries = []
-    for entry in entries:
-        entry_url = entry.get("url", "")
-        ok, _ = await _validate_public_http_url(entry_url)
-        if ok:
-            safe_entries.append(entry)
-    return {"title": title, "entries": safe_entries, "count": len(safe_entries)}
 
 
 @router.post("/scrape")

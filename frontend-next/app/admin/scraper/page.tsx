@@ -14,13 +14,6 @@ type ConfirmState = {
 	onConfirm?: () => void;
 };
 
-type DiscoverEntry = {
-	url: string;
-	title: string;
-	duration?: number;
-	thumbnail?: string;
-};
-
 type ScrapeAttempt = {
 	id: number;
 	phase: string;
@@ -80,14 +73,7 @@ const dlLabel: Record<string, { text: string; cls: string }> = {
 
 export default function AdminScraper() {
 	const [url, setUrl] = useState("");
-	const [inputMode, setInputMode] = useState<"single" | "batch" | "discover">(
-		"single",
-	);
-	const [discoverEntries, setDiscoverEntries] = useState<DiscoverEntry[]>([]);
-	const [discoverTitle, setDiscoverTitle] = useState("");
-	const [selectedDiscover, setSelectedDiscover] = useState<Set<string>>(
-		new Set(),
-	);
+	const [inputMode, setInputMode] = useState<"single" | "batch">("single");
 	const [scraping, setScraping] = useState(false);
 	const [videos, setVideos] = useState<ScrapedVideo[]>([]);
 	const [toast, setToast] = useState<{
@@ -355,21 +341,6 @@ export default function AdminScraper() {
 		e.preventDefault();
 		setScraping(true);
 		try {
-			if (inputMode === "discover") {
-				const res = await api.post("/admin/scrape/discover", {
-					url,
-					limit: 50,
-				});
-				setDiscoverTitle(res.data.title || "视频列表");
-				setDiscoverEntries(res.data.entries || []);
-				setSelectedDiscover(
-					new Set(
-						(res.data.entries || []).map((entry: DiscoverEntry) => entry.url),
-					),
-				);
-				showToast(`发现 ${res.data.count || 0} 个视频`);
-				return;
-			}
 			if (inputMode === "batch") {
 				const res = await api.post("/admin/scrape/batch", {
 					urls: url
@@ -391,22 +362,6 @@ export default function AdminScraper() {
 			fetchList();
 		} catch (e: any) {
 			showToast(e.response?.data?.detail || "抓取失败", "error");
-		} finally {
-			setScraping(false);
-		}
-	};
-
-	const handleScrapeDiscovered = async () => {
-		if (selectedDiscover.size === 0) return;
-		setScraping(true);
-		try {
-			const res = await api.post("/admin/scrape/batch", {
-				urls: [...selectedDiscover],
-			});
-			showToast(res.data.message);
-			fetchList();
-		} catch (e: any) {
-			showToast(e.response?.data?.detail || "批量抓取失败", "error");
 		} finally {
 			setScraping(false);
 		}
@@ -552,16 +507,13 @@ export default function AdminScraper() {
 							<label className="text-sm font-medium text-gray-700 dark:text-gray-300">
 								{inputMode === "batch"
 									? "批量 URL（每行一个，最多 50 个）"
-									: inputMode === "discover"
-										? "视频列表或频道 URL"
-										: "视频页面 URL"}
+									: "视频页面 URL"}
 							</label>
 							<div className="flex gap-2">
 								{(
 									[
 										["single", "单条"],
 										["batch", "批量"],
-										["discover", "发现列表"],
 									] as const
 								).map(([mode, label]) => (
 									<button
@@ -608,56 +560,10 @@ export default function AdminScraper() {
 								? "处理中..."
 								: inputMode === "batch"
 									? "批量抓取"
-									: inputMode === "discover"
-										? "发现视频"
-										: "开始抓取"}
+									: "开始抓取"}
 						</button>
 					</form>
 				</div>
-
-				{discoverEntries.length > 0 && (
-					<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm p-5 mb-6">
-						<div className="flex items-center justify-between mb-3">
-							<h2 className="font-medium">{discoverTitle}</h2>
-							<button
-								type="button"
-								onClick={handleScrapeDiscovered}
-								disabled={scraping || selectedDiscover.size === 0}
-								className="px-4 py-2 bg-primary-600 text-white text-sm rounded-lg disabled:opacity-50"
-							>
-								抓取已选（{selectedDiscover.size}）
-							</button>
-						</div>
-						<div className="space-y-2 max-h-96 overflow-auto">
-							{discoverEntries.map((entry) => (
-								<label
-									key={entry.url}
-									className="flex items-center gap-3 p-2 rounded hover:bg-gray-50 dark:hover:bg-gray-800"
-								>
-									<input
-										type="checkbox"
-										checked={selectedDiscover.has(entry.url)}
-										onChange={() =>
-											setSelectedDiscover((prev) => {
-												const next = new Set(prev);
-												next.has(entry.url)
-													? next.delete(entry.url)
-													: next.add(entry.url);
-												return next;
-											})
-										}
-									/>
-									<div className="min-w-0">
-										<div className="text-sm truncate">{entry.title}</div>
-										<div className="text-xs text-gray-400 truncate">
-											{entry.url}
-										</div>
-									</div>
-								</label>
-							))}
-						</div>
-					</div>
-				)}
 
 				{/* 列表标签页 */}
 				<div className="bg-white dark:bg-[#1f1f1f] rounded-xl shadow-sm overflow-hidden">
