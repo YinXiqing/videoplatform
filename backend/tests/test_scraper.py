@@ -847,3 +847,14 @@ def test_download_ytdlp_retries_on_transient_error(monkeypatch, tmp_path):
     out = S._download_ytdlp("http://x/v.mp4", tmp_path / "v.mp4", {}, 1000)
     assert calls["n"] == 2
     assert out.exists()
+
+
+@pytest.mark.asyncio
+async def test_ssrf_error_includes_offending_address(monkeypatch):
+    from app.routes.video.helpers import _validate_public_http_url
+
+    # 局部/保留 IP 应被拒绝，并在提示中包含具体地址
+    ok, reason = await _validate_public_http_url("http://192.168.1.50/video/1")
+    assert not ok
+    assert "192.168.1.50" in reason
+    assert "SSRF" in reason

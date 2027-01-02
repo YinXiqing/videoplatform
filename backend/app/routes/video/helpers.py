@@ -603,8 +603,34 @@ async def _validate_public_http_url(url: str) -> tuple[bool, str]:
     if parsed.username is not None or parsed.password is not None:
         return False, "URL 不允许包含用户名或密码"
     if not await _resolve_public_addresses(parsed.hostname):
-        return False, "目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）"
+        non_global = await _resolve_non_global_addresses(parsed.hostname)
+        detail = f"（{parsed.hostname} -> {', '.join(non_global)}）" if non_global else ""
+        return False, (
+            f"目标地址解析到内网/保留 IP，已拒绝（SSRF 防护）{detail}"
+        )
     return True, ""
+
+
+async def _resolve_non_global_addresses(hostname: str) -> list[str]:
+    """收集解析到的非公网地址（用于错误排查，仅用于提示）。"""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            hostname, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return []
+    bad = []
+    for family, _, _, _, sockaddr in infos:
+        try:
+            addr = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+        except ValueError:
+            bad.append(sockaddr[0])
+            continue
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if not addr.is_global:
+            bad.append(str(addr))
+    # 去重保序
+    return list(dict.fromkeys(bad))
 
 
 class _PinnedResolver(aiohttp.abc.AbstractResolver):
