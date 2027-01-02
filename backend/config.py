@@ -40,12 +40,9 @@ class Settings(BaseSettings):
 
     @property
     def YT_PROXY(self) -> str | None:
-        return (
-            self.SCRAPER_EGRESS_PROXY
-            or os.environ.get("HTTPS_PROXY")
-            or os.environ.get("HTTP_PROXY")
-            or None
-        )
+        # 只使用显式配置的抓取出口代理；未配置则直连。
+        # 不再自动回退通用的 HTTPS_PROXY/HTTP_PROXY（避免误用环境代理）。
+        return self.SCRAPER_EGRESS_PROXY.strip() or None
 
     @property
     def YT_COOKIES_FILE(self) -> str | None:

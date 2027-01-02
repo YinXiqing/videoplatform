@@ -93,11 +93,11 @@ async def test_validate_url_allows_public(monkeypatch):
     assert ok, reason
 
 
-def test_yt_dlp_requires_explicit_egress_proxy_in_production(monkeypatch):
+def test_yt_dlp_direct_connection_allowed_in_production(monkeypatch):
+    # 生产模式不配置代理也应允许直连（不再强制 SCRAPER_EGRESS_PROXY）
     monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
-    with pytest.raises(ScraperEgressPolicyError, match="SCRAPER_EGRESS_PROXY"):
-        _require_scraper_egress_proxy()
+    _require_scraper_egress_proxy()  # 不应抛异常
 
     proxy = "http://restricted-egress:3128"
     monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", proxy)

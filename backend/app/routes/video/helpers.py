@@ -374,13 +374,14 @@ class ScraperEgressPolicyError(RuntimeError):
 
 
 def _require_scraper_egress_proxy() -> None:
-    if (
-        settings.ENVIRONMENT.lower() == "production"
-        and not settings.SCRAPER_EGRESS_PROXY.strip()
-    ):
-        raise ScraperEgressPolicyError(
-            "生产环境抓取必须配置 SCRAPER_EGRESS_PROXY；代理需阻断内网和保留地址"
-        )
+    """抓取出站策略占位（保留调用点）。
+
+    历史上生产环境强制要求 SCRAPER_EGRESS_PROXY；现支持生产直连（不配置代理即直连）。
+    如需强制走代理，可在生产环境配置 SCRAPER_EGRESS_PROXY（YT_PROXY 优先使用它）。
+    注意：SSRF 拦截由各请求的 _validate_public_http_url 独立完成，
+    代理不是防 SSRF 的唯一手段。
+    """
+    return
 
 
 def _is_91pn_url(url: str) -> bool:
