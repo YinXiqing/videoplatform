@@ -50,7 +50,6 @@ const existingVideo: Video = {
 	category_id: null,
 	category: null,
 	category_name: null,
-	source_url: null,
 	video_url: null,
 	page_url: null,
 	hls_ready: false,

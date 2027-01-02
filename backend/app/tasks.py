@@ -39,7 +39,8 @@ async def _probe(src_path: str) -> dict:
     return await asyncio.get_running_loop().run_in_executor(None, _run)
 
 
-async def build_hls(src_path: str, hls_dir: Path, progress_cb=None) -> bool:
+async def build_hls(src_path: str, hls_dir: Path, progress_cb=None,
+                    proc_state: dict | None = None) -> bool:
     """把视频切片为单码率 HLS（保持原始分辨率）。
 
     策略：
@@ -86,15 +87,27 @@ async def build_hls(src_path: str, hls_dir: Path, progress_cb=None) -> bool:
 
     loop = asyncio.get_running_loop()
     ok = False
+
+    def _record_pid(pid: int) -> None:
+        # 供超时清理方按进程组 kill：start_new_session=True 使 ffmpeg 成为
+        # 新会话/进程组 leader，其子进程同组，killpg 可整组终止
+        if proc_state is not None:
+            proc_state["pid"] = pid
+
     try:
         if progress_cb is None:
             def _run():
-                return subprocess.run(
-                    [*base_cmd, str(m3u8_path)], capture_output=True, timeout=1200)
-            result = await loop.run_in_executor(None, _run)
-            ok = result.returncode == 0
+                proc = subprocess.Popen(
+                    [*base_cmd, str(m3u8_path)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True)
+                _record_pid(proc.pid)
+                stdout, stderr = proc.communicate(timeout=1200)
+                return proc.returncode, stderr
+            rc, stderr = await loop.run_in_executor(None, _run)
+            ok = rc == 0
             if not ok:
-                stderr_tail = (result.stderr or b"").decode(errors="replace")[-500:]
+                stderr_tail = (stderr or b"").decode(errors="replace")[-500:]
                 logger.warning("hls_build_failed", src=src_path, stderr=stderr_tail)
         else:
             dur = float(info.get("format", {}).get("duration") or 0)
@@ -106,7 +119,9 @@ async def build_hls(src_path: str, hls_dir: Path, progress_cb=None) -> bool:
                 proc = subprocess.Popen(
                     [*base_cmd, "-progress", "pipe:1", str(m3u8_path)],
                     stdout=subprocess.PIPE, stderr=open(err_path, "w"),
-                    text=True, errors="replace")
+                    text=True, errors="replace",
+                    start_new_session=True)
+                _record_pid(proc.pid)
                 for line in proc.stdout:
                     if line.startswith("out_time_ms="):
                         try:
@@ -400,6 +415,29 @@ async def recover_stale_background_jobs() -> int:
                 ).with_for_update(skip_locked=True)
             )).scalars().all()
         )
+        # ScrapeAttempt 增长治理：每条抓取记录保留最近 20 次尝试，
+        # 并删除 90 天前已结束的旧记录，防止尝试表无限膨胀
+        from sqlalchemy import text as sa_text
+        try:
+            r1 = await db.execute(sa_text(
+                "DELETE FROM scrape_attempts a USING ("
+                "  SELECT id, row_number() OVER ("
+                "    PARTITION BY scraped_id ORDER BY id DESC"
+                "  ) AS rn FROM scrape_attempts"
+                ") ranked WHERE ranked.id = a.id AND ranked.rn > 20"
+            ))
+            r2 = await db.execute(
+                sa_text(
+                    "DELETE FROM scrape_attempts WHERE finished_at IS NOT NULL "
+                    "AND finished_at < :cutoff"
+                ),
+                {"cutoff": now - timedelta(days=90)},
+            )
+            pruned = (r1.rowcount or 0) + (r2.rowcount or 0)
+            if pruned:
+                logger.info("scrape_attempts_pruned", pruned=pruned)
+        except Exception as e:
+            logger.warning("scrape_attempts_prune_failed", error=str(e))
         await db.commit()
     for kind, entity_id, token in reservations_to_release:
         try:

@@ -68,13 +68,7 @@ export default function VideoPreviewModal({ video, onClose, actions }: Props) {
 		api
 			.get(`/video/stream/${video.id}`)
 			.then(async ({ data }) => {
-				if (data.is_external) {
-					const Hls = await loadHls();
-					initHls(
-						`/api/video/proxy?url=${encodeURIComponent(data.video_url)}&referer=${encodeURIComponent(video.page_url || "")}`,
-						Hls,
-					);
-				} else if (data.is_hls) {
+				if (data.is_hls) {
 					const Hls = await loadHls();
 					initHls(data.video_url, Hls);
 				} else {

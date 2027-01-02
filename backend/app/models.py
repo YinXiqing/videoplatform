@@ -73,7 +73,6 @@ class Video(Base):
     view_count: Mapped[int] = mapped_column(Integer, default=0)
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     category_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
-    source_url: Mapped[str | None] = mapped_column(Text)
     page_url: Mapped[str | None] = mapped_column(Text)
     http_headers: Mapped[str | None] = mapped_column(Text)  # JSON，存抓取时的请求头
     hls_ready: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -117,7 +116,6 @@ class Video(Base):
             "category_id": self.category_id,
             "category": self.category_rel.slug if self.category_rel else None,
             "category_name": self.category_rel.name if self.category_rel else None,
-            "source_url": self.source_url,
             "video_url": play_url,
             "page_url": self.page_url,
             "hls_ready": self.hls_ready,
@@ -257,11 +255,9 @@ class ScrapedVideoInfo(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str | None] = mapped_column(String(255))
-    description: Mapped[str | None] = mapped_column(Text)
     cover_url: Mapped[str | None] = mapped_column(Text)
     video_url: Mapped[str | None] = mapped_column(Text)
     duration: Mapped[int] = mapped_column(Integer, default=0)
-    tags: Mapped[str | None] = mapped_column(String(500))
     scraped_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
     status: Mapped[str] = mapped_column(String(20), default="pending")
     http_headers: Mapped[str | None] = mapped_column(Text)
@@ -281,19 +277,6 @@ class ScrapedVideoInfo(Base):
     __table_args__ = (
         Index("ix_scraped_videos_download_queue", "download_status", "download_queued_at"),
     )
-
-
-class ScrapeArtifact(Base):
-    __tablename__ = "scrape_artifacts"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    scraped_id: Mapped[int] = mapped_column(Integer, ForeignKey("scraped_videos.id", ondelete="CASCADE"), nullable=False, index=True)
-    kind: Mapped[str] = mapped_column(String(30), nullable=False)
-    uri: Mapped[str] = mapped_column(Text, nullable=False)
-    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
-    checksum: Mapped[str | None] = mapped_column(String(128))
-    metadata_json: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class ScrapeAttempt(Base):

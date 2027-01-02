@@ -6,7 +6,7 @@ import re, asyncio, json, time, hashlib
 from urllib.parse import urljoin, urlparse, unquote
 from app.logger import logger
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
+from sqlalchemy import select, func
 from app.models import Video
 from config import settings
 import aiohttp, aiofiles
@@ -87,26 +87,6 @@ def _check_video_magic(data: bytes) -> bool:
 
 def _check_image_magic(data: bytes) -> bool:
     return any(check(data) for check in _IMAGE_MAGIC)
-
-
-async def _get_duration(path) -> int:
-    try:
-        import subprocess as _subprocess, re as _re
-        loop = asyncio.get_running_loop()
-
-        def _run():
-            r = _subprocess.run(
-                [get_ffmpeg_exe(), "-i", str(path)],
-                capture_output=True, text=True, timeout=10,
-            )
-            m = _re.search(r"Duration: (\d+):(\d+):(\d+)", r.stderr)
-            if m:
-                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            return 0
-
-        return await loop.run_in_executor(None, _run)
-    except Exception:
-        return 0
 
 
 def _apply_rotation(width: int, height: int, rotation: float) -> tuple[int, int]:
@@ -236,13 +216,17 @@ async def _delete_video(db: AsyncSession, video: Video):
     await db.delete(video)
 
 
+# 抓取下载统一使用的格式选择：优先 mp4 直链，其次兼容回退
+SCRAPE_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+SCRAPE_EXTRACTOR_ARGS = {"youtube": {"skip": ["dash"]}}
+
+
 def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = None):
     """共享的 yt-dlp 信息提取（同步函数，需在线程池中运行）。
     返回 (title, cover_url, duration, video_url, http_headers, is_m3u8, resolution) 元组；
     resolution 形如 "1920x1080"，无法获取时为 None。
     """
     import yt_dlp
-    _require_scraper_egress_proxy()
     ydl_opts = {
         "quiet": True, "no_warnings": True, "skip_download": True,
         "noplaylist": True, "socket_timeout": 20,
@@ -251,8 +235,10 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
         ydl_opts["format"] = format_str
     if extractor_args:
         ydl_opts["extractor_args"] = extractor_args
-    # 显式传 proxy（None/未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
-    ydl_opts["proxy"] = _yt_dlp_proxy()
+    # 配置了显式出站代理时才覆盖；未配置则不设该键，让 yt-dlp 读取系统环境变量
+    _proxy = _yt_dlp_proxy()
+    if _proxy:
+        ydl_opts["proxy"] = _proxy
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
@@ -280,6 +266,11 @@ def _ydlp_extract(url: str, format_str: str = "", extractor_args: dict | None = 
     http_headers = _sanitize_http_headers(best.get("http_headers") or {})
     if url not in http_headers.get("Referer", ""):
         http_headers["Referer"] = url
+    # 补全 Origin：部分 CDN 校验 Origin 头，取页面 URL 的 scheme+host
+    if "Origin" not in http_headers:
+        parsed_origin = urlparse(url)
+        if parsed_origin.scheme and parsed_origin.hostname:
+            http_headers["Origin"] = f"{parsed_origin.scheme}://{parsed_origin.hostname}"
 
     return title, cover_url, duration, video_url, http_headers, bool(m3u8), resolution
 
@@ -369,35 +360,66 @@ def _extract_91pn(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
     return title, cover_url, duration, video_url, headers, True, None
 
 
-class ScraperEgressPolicyError(RuntimeError):
-    pass
-
-
-def _require_scraper_egress_proxy() -> None:
-    """抓取出站策略占位（保留调用点）。
-
-    历史上生产环境强制要求 SCRAPER_EGRESS_PROXY；现支持生产直连（不配置代理即直连）。
-    如需强制走代理，可在生产环境配置 SCRAPER_EGRESS_PROXY（YT_PROXY 优先使用它）。
-    注意：SSRF 拦截由各请求的 _validate_public_http_url 独立完成，
-    代理不是防 SSRF 的唯一手段。
-    """
-    return
-
-
 def _is_91pn_url(url: str) -> bool:
     hostname = (urlparse(url).hostname or "").lower()
     return "91pn" in hostname or "91porn" in hostname
 
 
-def _yt_dlp_proxy() -> str:
-    """yt-dlp 的 proxy 参数：未配置抓取代理时返回 ""（yt-dlp 映射为 __noproxy__ 直连）。
+def _yt_dlp_proxy() -> str | None:
+    """yt-dlp 的 proxy 参数值。
 
-    必须显式传 ""（而不是 None）：None 会让 yt-dlp 回退读取 HTTPS/HTTP_PROXY 环境变量，
-    导致误用环境代理。
+    - 配置了 SCRAPER_EGRESS_PROXY → 返回该代理地址，yt-dlp 走显式代理
+    - 未配置 → 返回 None，yt-dlp 自动读取系统 HTTPS_PROXY/HTTP_PROXY 环境变量
+
+    调用方应在 SCRAPER_EGRESS_PROXY 有值时才把返回值写入 ydl_opts["proxy"]，
+    否则不设该键，让 yt-dlp 走系统代理。
     """
-    return settings.YT_PROXY or ""
-    hostname = (urlparse(url).hostname or "").lower()
-    return "91pn" in hostname or "91porn" in hostname
+    return settings.YT_PROXY or None
+
+
+def _is_non_transient_network_error(err: Exception) -> bool:
+    """硬性网络不可达（非 transient）：不重试，避免无意义重试。
+
+    例如 Errno 101 Network is unreachable / 无法解析主机等，往往是主机无出网/需代理，
+    立即失败并给出可操作提示更清楚。
+    """
+    msg = str(err).lower()
+    if "network is unreachable" in msg or "nodename nor servname" in msg \
+            or "name or service not known" in msg or "temporary failure in name resolution" in msg:
+        return True
+    # yt-dlp 包裹的 DownloadError 需要看内部原因
+    cause = getattr(err, "msg", None) or str(getattr(err, "cause", ""))
+    blob = f"{msg} {cause}".lower()
+    if "network is unreachable" in blob or "nodename nor servname" in blob \
+            or "name or service not known" in blob or "temporary failure in name resolution" in blob:
+        return True
+    return False
+
+
+def _extract_source(url: str):
+    """按来源选择适配器：91pn / hsex / 通用 yt-dlp。
+    返回 (title, cover_url, duration, video_url, http_headers, is_m3u8, resolution)。
+    """
+    if _is_91pn_url(url):
+        return _extract_91pn(url)
+    if _is_hsex_url(url):
+        return _extract_hsex(url)
+    return _ydlp_extract(url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
+
+
+def _extract_source_with_retry(url: str, retries: int = 1):
+    """提取视频信息；transient 网络错误重试（默认额外 1 次），
+    硬性网络不可达（DNS/路由）立即失败不重试。"""
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            return _extract_source(url)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if _is_non_transient_network_error(e) or attempt >= retries:
+                raise
+            time.sleep(1 + attempt)
+    raise last_err or RuntimeError("提取视频信息失败")
 
 
 def _is_hsex_url(url: str) -> bool:
@@ -478,7 +500,11 @@ def _extract_hsex(url: str) -> tuple[str, str, int, str, dict, bool, str | None]
         if video_url.startswith("/"):
             video_url = urljoin(url, video_url)
 
-    headers = _sanitize_http_headers({"Referer": url, "User-Agent": "Mozilla/5.0"})
+    headers = _sanitize_http_headers({
+        "Referer": url,
+        "User-Agent": "Mozilla/5.0",
+        "Origin": f"{urlparse(url).scheme}://{urlparse(url).hostname}",
+    })
     return title, cover_url, duration, video_url, headers, is_m3u8, None
 
 
@@ -486,7 +512,6 @@ def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
     """通用发现列表页面中的视频，不依赖特定网站规则。"""
     import yt_dlp
 
-    _require_scraper_egress_proxy()
     limit = max(1, min(limit, 50))
     ydl_opts = {
         "quiet": True,
@@ -496,8 +521,10 @@ def _ydlp_discover(url: str, limit: int = 50) -> tuple[str, list[dict]]:
         "playlistend": limit,
         "socket_timeout": 20,
     }
-    # 显式传 proxy（None/未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
-    ydl_opts["proxy"] = _yt_dlp_proxy()
+    # 配置了显式出站代理时才覆盖；未配置则不设该键，让 yt-dlp 读取系统环境变量
+    _proxy = _yt_dlp_proxy()
+    if _proxy:
+        ydl_opts["proxy"] = _proxy
     if settings.YT_COOKIES_FILE:
         ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
@@ -547,22 +574,49 @@ def _sanitize_http_headers(headers: dict) -> dict:
 
 import ipaddress
 
-BLOCKED = re.compile(
-    r"^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::\]|::1|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:)",
-    re.I,
-)
+# Python 3.11 起把 Teredo (2001::/32) 和文档前缀 (2001:db8::/32) 归入 is_private，
+# 但 Teredo 是公网可路由地址，不应被 SSRF 校验拦截。
+# 改用显式枚举真正不可路由的 IPv6 范围，而不依赖 is_global/is_private。
+_NON_ROUTABLE_V6 = [
+    ipaddress.ip_network("fc00::/7"),       # Unique Local Address (ULA)
+    ipaddress.ip_network("::1/128"),        # loopback
+    ipaddress.ip_network("fe80::/10"),      # link-local
+    ipaddress.ip_network("::ffff:0:0/96"), # IPv4-mapped
+    ipaddress.ip_network("::/128"),         # unspecified
+    ipaddress.ip_network("100::/64"),       # discard (RFC 6666)
+    ipaddress.ip_network("2001:db8::/32"), # documentation (RFC 3849)
+]
 
-def _is_private_ip(hostname: str) -> bool:
-    """用 ipaddress 模块二次校验，防止十六进制/十进制 IP 绕过正则"""
+
+def _is_routable_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断 IP 是否公网可路由（可安全向外发请求）。
+
+    IPv4 直接用 is_global；IPv6 改用显式范围检查，
+    避免 Python 3.11+ 把 Teredo (2001::/32) 误归为 private 导致误拦截。
+    """
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr.is_global
+    # IPv6：显式排除不可路由范围，其余视为可路由
+    return not any(addr in net for net in _NON_ROUTABLE_V6)
+
+
+def _sync_host_is_public(hostname: str) -> bool:
+    """同步版公网校验：供 yt-dlp 进度回调等非事件循环线程使用。
+    解析到的地址全部公网可路由才返回 True。"""
     try:
-        ip = ipaddress.ip_address(hostname)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
-    except ValueError:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except Exception:
         return False
-
-
-async def _resolve_public_only(hostname: str) -> bool:
-    return bool(await _resolve_public_addresses(hostname))
+    for family, _, _, _, sockaddr in infos:
+        try:
+            addr = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if not _is_routable_ip(addr):
+            return False
+    return True
 
 
 async def _resolve_public_addresses(hostname: str) -> list[tuple[str, int]]:
@@ -581,7 +635,7 @@ async def _resolve_public_addresses(hostname: str) -> list[tuple[str, int]]:
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
             addr = addr.ipv4_mapped
             family = socket.AF_INET
-        if not addr.is_global:
+        if not _is_routable_ip(addr):
             return []
         addresses.add((str(addr), family))
     return list(addresses)
@@ -627,7 +681,7 @@ async def _resolve_non_global_addresses(hostname: str) -> list[str]:
             continue
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
             addr = addr.ipv4_mapped
-        if not addr.is_global:
+        if not _is_routable_ip(addr):
             bad.append(str(addr))
     # 去重保序
     return list(dict.fromkeys(bad))
@@ -636,7 +690,10 @@ async def _resolve_non_global_addresses(hostname: str) -> list[str]:
 class _PinnedResolver(aiohttp.abc.AbstractResolver):
     def __init__(self, hostname: str, addresses: list[tuple[str, int]]):
         self.hostname = hostname.encode("idna").decode("ascii").lower().rstrip(".")
-        self.addresses = addresses
+        # 优先 IPv4：当同时有 IPv4/IPv6 时先尝试 IPv4，避免 IPv6 不通导致连接失败
+        ipv4 = [(a, f) for a, f in addresses if f == socket.AF_INET]
+        ipv6 = [(a, f) for a, f in addresses if f != socket.AF_INET]
+        self.addresses = ipv4 + ipv6
 
     async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
         if host.encode("idna").decode("ascii").lower().rstrip(".") != self.hostname:
@@ -719,48 +776,6 @@ async def _fetch_public_bytes(
     raise ValueError("重定向次数超出限制")
 
 
-# ── /proxy 域名白名单 ──
-# 入口域名：来自 DB 中 Video.source_url，60s 刷新
-_allowed_hosts: set[str] = set()
-_allowed_hosts_at: float = 0.0
-_ALLOWED_HOSTS_TTL = 60.0
-
-# 分段域名：白名单清单文件中引用的 CDN 域名（如 m3u8 内的分片域名），1h TTL
-_segment_hosts = cachetools.TTLCache(maxsize=2000, ttl=3600)
-
-
-async def _get_allowed_hosts(db: AsyncSession) -> set[str]:
-    global _allowed_hosts, _allowed_hosts_at
-    now = time.monotonic()
-    if now - _allowed_hosts_at > _ALLOWED_HOSTS_TTL:
-        try:
-            # 白名单数据源：管理端抓取清单的源 URL（Video.source_url 已无写入方）
-            from app.models import ScrapedVideoInfo
-            rows = (await db.execute(
-                select(ScrapedVideoInfo.source_url).where(ScrapedVideoInfo.source_url.isnot(None))
-            )).scalars().all()
-            hosts = set()
-            for u in rows:
-                try:
-                    h = urlparse(u).hostname
-                    if h:
-                        hosts.add(h.lower().rstrip("."))
-                except Exception:
-                    continue
-            _allowed_hosts = hosts
-            _allowed_hosts_at = now
-        except Exception as e:
-            logger.warning("allowed_hosts_refresh_failed", error=str(e))
-    return _allowed_hosts
-
-
-def _is_allowed_proxy_host(host: str) -> bool:
-    """域名是否在白名单（入口域名或清单内引用的分段域名）内"""
-    if host in _allowed_hosts or host in _segment_hosts:
-        return True
-    # 子域名场景：cdn.example.com 允许 example.com 白名单通过
-    return any(host == h or host.endswith("." + h) for h in _allowed_hosts)
-
 # 未登录用户播放量去重：{(ip, video_id): timestamp}，1 小时 TTL，自动淘汰
 _ip_view_cache = cachetools.TTLCache(maxsize=10000, ttl=3600)
 
@@ -772,7 +787,11 @@ _cover_disk_cache = cachetools.TTLCache(maxsize=2000, ttl=86400)
 
 
 async def _cache_remote_cover(cover_url: str, referer: str) -> str:
-    """首次下载远端封面到本地，后续直接返回本地路径避免重复下载"""
+    """首次下载远端封面到本地，后续直接返回本地路径避免重复下载。
+
+    下载经 _fetch_public_bytes：公网校验 + pin resolver（防 SSRF/DNS 重绑定），
+    失败时回退返回原 URL，由调用方决定如何处理。
+    """
     cache_key = cover_url.split("?")[0]
     if cache_key in _cover_disk_cache:
         cached = _cover_disk_cache[cache_key]
@@ -791,14 +810,15 @@ async def _cache_remote_cover(cover_url: str, referer: str) -> str:
         if fpath.exists():
             _cover_disk_cache[cache_key] = fname
             return fname
-        async with _get_session().get(cover_url,
-                headers={"User-Agent": "Mozilla/5.0", "Referer": referer},
-                ssl=False, timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status >= 400:
-                return cover_url
-            content = await r.content.read(settings.MAX_COVER_SIZE + 1)
-        if len(content) > settings.MAX_COVER_SIZE:
-            logger.warning("remote_cover_too_large", url=cover_url)
+        content, content_type, _ = await _fetch_public_bytes(
+            cover_url,
+            max_bytes=settings.MAX_COVER_SIZE,
+            timeout_seconds=15,
+            headers={"Referer": referer},
+        )
+        if not content_type.startswith("image/"):
+            logger.warning("remote_cover_bad_content_type", url=cover_url[:200],
+                           content_type=content_type)
             return cover_url
         async with aiofiles.open(fpath, "wb") as f:
             await f.write(content)

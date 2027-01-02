@@ -6,8 +6,6 @@ import uuid
 import pytest
 
 from app.routes.video.helpers import (
-    ScraperEgressPolicyError,
-    _require_scraper_egress_proxy,
     _validate_public_http_url,
 )
 from app.routes.admin.scraper import (
@@ -93,15 +91,28 @@ async def test_validate_url_allows_public(monkeypatch):
     assert ok, reason
 
 
-def test_yt_dlp_direct_connection_allowed_in_production(monkeypatch):
-    # 生产模式不配置代理也应允许直连（不再强制 SCRAPER_EGRESS_PROXY）
+@pytest.mark.asyncio
+async def test_validate_url_allows_teredo_ipv6(monkeypatch):
+    """Teredo IPv6 (2001::/32) 是公网可路由地址，不应被 SSRF 校验拦截。
+    Python 3.11+ 把该前缀标记为 is_private=True，需用显式范围检查绕过。"""
+    loop = asyncio.get_running_loop()
+
+    async def fake(host, port, **kwargs):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::68f4:2be7", 0, 0, 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    ok, reason = await _validate_public_http_url("https://hsex.icu/video-1236111.htm")
+    assert ok, f"Teredo IPv6 地址不应被拒绝，实际原因：{reason}"
+
+
+def test_yt_proxy_only_uses_explicit_configured_proxy(monkeypatch):
+    # 生产模式不配置代理也允许直连；配置了 SCRAPER_EGRESS_PROXY 才走显式代理
     monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
-    _require_scraper_egress_proxy()  # 不应抛异常
+    assert settings.YT_PROXY is None
 
     proxy = "http://restricted-egress:3128"
     monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", proxy)
-    _require_scraper_egress_proxy()
     assert settings.YT_PROXY == proxy
 
 
@@ -267,7 +278,7 @@ async def test_batch_scrape_deduplicates_repeated_urls(client, monkeypatch):
         return "Scraped title", None, 30, "https://cdn.example.com/video.mp4", {}, False, None
 
     monkeypatch.setattr(scraper_routes, "_validate_public_http_url", allow_public)
-    monkeypatch.setattr(scraper_routes, "_ydlp_extract", extract)
+    monkeypatch.setattr(scraper_routes, "_extract_source_with_retry", extract)
 
     try:
         response = await client.post(
@@ -324,7 +335,7 @@ async def test_single_scrape_uses_canonical_url_for_repeat_detection(client, mon
         return "Scraped title", None, 30, "https://cdn.example.com/video.mp4", {}, False, None
 
     monkeypatch.setattr(scraper_routes, "_validate_public_http_url", allow_public)
-    monkeypatch.setattr(scraper_routes, "_ydlp_extract", extract)
+    monkeypatch.setattr(scraper_routes, "_extract_source_with_retry", extract)
 
     try:
         first = await client.post(
@@ -702,7 +713,7 @@ async def test_scrape_routes_hsex_to_adapter(client, monkeypatch):
                 "https://cdn.example/hls/1/index.m3u8",
                 {"Referer": url, "User-Agent": "UA"}, True, "640x360")
 
-    monkeypatch.setattr(scraper_mod, "_extract_hsex", fake_extract)
+    monkeypatch.setattr(scraper_mod, "_extract_source_with_retry", fake_extract)
     monkeypatch.setattr(scraper_mod, "_validate_public_http_url",
                       lambda url: asyncio.sleep(0, result=(True, "")))
     hsex_url = f"https://hsex.icu/video-{uuid.uuid4().int}"
@@ -725,7 +736,8 @@ def test_yt_proxy_only_uses_explicit_scrper_proxy(monkeypatch):
 
 
 def test_ytdlp_extract_passes_proxy_none_when_unconfigured(monkeypatch):
-    """YT_PROXY 未配置时，yt-dlp 应显式 proxy=None（避免回退 env 代理）。"""
+    """YT_PROXY 未配置时，yt-dlp 不设 proxy 键，让它自动读取系统环境变量（HTTPS_PROXY 等）。
+    配置了 SCRAPER_EGRESS_PROXY 时，才显式写入 proxy 键覆盖系统代理。"""
     import asyncio
     from app.routes.video import helpers
 
@@ -748,14 +760,20 @@ def test_ytdlp_extract_passes_proxy_none_when_unconfigured(monkeypatch):
                              "http_headers": {}}],
             }
 
-    monkeypatch.setattr(helpers, "_require_scraper_egress_proxy", lambda: None)
     import yt_dlp
     monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
-    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
 
+    # 未配置时：ydl_opts 里不应有 proxy 键（让 yt-dlp 自行读取系统环境变量）
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
+    captured.clear()
     helpers._ydlp_extract("https://example.com/video/1", "", None)
-    # 关键：未配置代理时显式 proxy=""（yt-dlp 映射 __noproxy__ 直连，不回退 env 代理）
-    assert captured.get("proxy", "MISSING") == ""
+    assert "proxy" not in captured, f"未配置代理时不应写入 proxy 键，实际: {captured.get('proxy')!r}"
+
+    # 配置了代理时：ydl_opts 里应写入对应的代理地址
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "http://proxy:3128")
+    captured.clear()
+    helpers._ydlp_extract("https://example.com/video/1", "", None)
+    assert captured.get("proxy") == "http://proxy:3128"
 
 
 # ── 下载重试 ──
@@ -858,3 +876,94 @@ async def test_ssrf_error_includes_offending_address(monkeypatch):
     assert not ok
     assert "192.168.1.50" in reason
     assert "SSRF" in reason
+
+
+# ── _yt_dlp_proxy 行为 ──
+
+def test_yt_dlp_proxy_returns_none_when_unconfigured(monkeypatch):
+    """_yt_dlp_proxy() 未配置时返回 None（让 yt-dlp 读取系统环境变量），
+    配置了 SCRAPER_EGRESS_PROXY 时返回对应地址。"""
+    from app.routes.video.helpers import _yt_dlp_proxy
+    from config import settings
+
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "")
+    assert _yt_dlp_proxy() is None
+
+    monkeypatch.setattr(settings, "SCRAPER_EGRESS_PROXY", "http://proxy.example:3128")
+    assert _yt_dlp_proxy() == "http://proxy.example:3128"
+
+
+# ── /proxy 端点使用 pinned-resolver 防止 DNS 重绑定 ──
+
+@pytest.mark.asyncio
+async def test_proxy_endpoint_uses_pinned_resolver(client, monkeypatch):
+    """GET /api/admin/proxy 应经 _fetch_public_bytes（pin resolver），
+    而不是直接用 _get_session（无 DNS 重绑定防护）。"""
+    import importlib
+    from app.routes.admin import scraper as scraper_mod
+
+    # 注册管理员
+    await client.post("/api/auth/register",
+                      json={"username": "testuser_proxyadmin",
+                            "email": "proxyadmin@example.com",
+                            "password": "secret123"})
+    lr = await client.post("/api/auth/login",
+                           json={"username": "testuser_proxyadmin",
+                                 "password": "secret123"})
+    token = lr.json()["access_token"]
+    from app.database import AsyncSessionLocal
+    from app.models import User
+    from sqlalchemy import select as sa_select
+    async with AsyncSessionLocal() as db:
+        u = (await db.execute(sa_select(User).where(User.username == "testuser_proxyadmin"))).scalar_one()
+        u.role = "admin"
+        await db.commit()
+
+    fetch_called = {}
+
+    async def fake_fetch(url, *, max_bytes, max_redirects=5, timeout_seconds=30, headers=None):
+        fetch_called["url"] = url
+        return b"#EXTM3U\nhttps://cdn.example/seg001.ts\n", "application/vnd.apple.mpegurl", url
+
+    monkeypatch.setattr(scraper_mod, "_fetch_public_bytes", fake_fetch)
+
+    target = "https://cdn.example/playlist.m3u8"
+    res = await client.get(
+        f"/api/admin/proxy?url={target}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    # 关键：必须经 _fetch_public_bytes（pin resolver），而非旧的 _get_session
+    assert fetch_called.get("url") == target, (
+        f"proxy 端点未调用 _fetch_public_bytes，实际调用: {fetch_called}"
+    )
+    assert res.status_code == 200
+    # m3u8 内容应被重写为本地代理路径
+    body_text = res.content.decode()
+    assert "/api/admin/proxy?url=" in body_text
+
+
+@pytest.mark.asyncio
+async def test_proxy_endpoint_rejects_private_ip(client):
+    """GET /api/admin/proxy 对内网地址应返回 400。"""
+    await client.post("/api/auth/register",
+                      json={"username": "testuser_proxyadmin2",
+                            "email": "proxyadmin2@example.com",
+                            "password": "secret123"})
+    lr = await client.post("/api/auth/login",
+                           json={"username": "testuser_proxyadmin2",
+                                 "password": "secret123"})
+    token = lr.json()["access_token"]
+    from app.database import AsyncSessionLocal
+    from app.models import User
+    from sqlalchemy import select as sa_select
+    async with AsyncSessionLocal() as db:
+        u = (await db.execute(sa_select(User).where(User.username == "testuser_proxyadmin2"))).scalar_one()
+        u.role = "admin"
+        await db.commit()
+
+    res = await client.get(
+        "/api/admin/proxy?url=http://192.168.1.1/secret.m3u8",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res.status_code == 400
+    assert "SSRF" in res.json().get("detail", "")

@@ -31,7 +31,6 @@ export interface Video {
 	category_id: number | null;
 	category: string | null;
 	category_name: string | null;
-	source_url: string | null;
 	video_url: string | null;
 	page_url: string | null;
 	hls_ready: boolean;
@@ -81,10 +80,8 @@ export interface ScrapedVideo {
 	id: number;
 	source_url: string;
 	title: string | null;
-	description: string | null;
 	cover_url: string | null;
 	video_url: string | null;
-	tags: string | null;
 	scraped_at: string | null;
 	status: string;
 	duration: number;

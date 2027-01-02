@@ -1,14 +1,15 @@
 """管理后台：抓取、下载、导入、代理"""
 
-import uuid, asyncio, json, shutil, time
+import asyncio, json, shutil, time
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 from app.routes.video.helpers import (
-    _get_session, paginate, _ydlp_extract, _ydlp_discover,
-    _extract_91pn, _is_91pn_url, _extract_hsex, _is_hsex_url, _yt_dlp_proxy,
+    paginate, _ydlp_discover, SCRAPE_FORMAT,
+    _is_91pn_url, _is_hsex_url, _yt_dlp_proxy,
+    _extract_source, _extract_source_with_retry,
+    _is_non_transient_network_error, _sync_host_is_public,
     _validate_public_http_url, _fetch_public_bytes,
-    ScraperEgressPolicyError, _require_scraper_egress_proxy,
 )
 from app.routes.admin.scrape_adapters import canonicalize_url
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -18,7 +19,7 @@ from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
-import aiohttp, aiofiles
+import aiofiles
 from app.deps import get_db, require_admin
 from app.models import User, Video, ScrapedVideoInfo, ScrapeAttempt
 from app.logger import logger
@@ -33,10 +34,6 @@ router = APIRouter(tags=["admin"])
 
 
 # ── 抓取 ──
-
-SCRAPE_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-SCRAPE_EXTRACTOR_ARGS = {"youtube": {"skip": ["dash"]}}
-
 
 class ScrapeDownloadTooLarge(RuntimeError):
     pass
@@ -128,6 +125,24 @@ class DiscoverIn(BaseModel):
     limit: int = 50
 
 
+async def _sanitize_extracted_urls(video_url: str, cover_url: str) -> tuple[str, str, str | None]:
+    """校验提取出的媒体/封面地址为公网 URL（SSRF 防护），返回 (video_url, cover_url, error)。
+
+    视频地址不合法时返回错误原因，由调用方决定如何呈现；
+    封面地址不合法时静默丢弃（记录日志），不阻塞抓取。
+    """
+    media_ok, media_reason = await _validate_public_http_url(video_url)
+    if not media_ok:
+        return video_url, cover_url, f"抓取到的视频地址不安全: {media_reason}"
+    if cover_url:
+        cover_ok, cover_reason = await _validate_public_http_url(cover_url)
+        if not cover_ok:
+            logger.warning("scrape_cover_url_blocked",
+                           cover_url=cover_url[:200], reason=cover_reason)
+            cover_url = ""
+    return video_url, cover_url, None
+
+
 @router.post("/scrape/discover")
 async def discover_scrape_list(data: DiscoverIn, _: User = Depends(require_admin)):
     url = data.url.strip()
@@ -138,8 +153,6 @@ async def discover_scrape_list(data: DiscoverIn, _: User = Depends(require_admin
     loop = asyncio.get_running_loop()
     try:
         title, entries = await loop.run_in_executor(None, _ydlp_discover, url, data.limit)
-    except ScraperEgressPolicyError as e:
-        raise HTTPException(503, str(e)) from e
     except Exception as e:
         raise HTTPException(500, _friendly_scrape_error(e))
 
@@ -168,29 +181,18 @@ async def scrape_video(data: ScrapeIn, db: AsyncSession = Depends(get_db),
         raise HTTPException(409, "该 URL 已抓取过")
     loop = asyncio.get_running_loop()
     try:
-        if not _is_91pn_url(url):
-            _require_scraper_egress_proxy()
-        if _is_91pn_url(url):
-            title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                None, _extract_91pn, url)
-        elif _is_hsex_url(url):
-            title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                None, _extract_hsex, url)
-        else:
-            title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                None, _ydlp_extract, url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
-    except ScraperEgressPolicyError as e:
-        raise HTTPException(503, str(e)) from e
+        title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = \
+            await loop.run_in_executor(None, _extract_source_with_retry, url)
     except Exception as e:
         raise HTTPException(500, _friendly_scrape_error(e))
 
-    media_ok, media_reason = await _validate_public_http_url(video_url)
-    if not media_ok:
-        raise HTTPException(400, f"抓取到的视频地址不安全: {media_reason}")
+    video_url, cover_url, media_error = await _sanitize_extracted_urls(video_url, cover_url)
+    if media_error:
+        raise HTTPException(400, media_error)
 
-    scraped = ScrapedVideoInfo(source_url=url, title=title, description="",
+    scraped = ScrapedVideoInfo(source_url=url, title=title,
                                video_url=video_url, cover_url=cover_url, duration=duration,
-                               tags="", http_headers=json.dumps(http_headers) if http_headers else None,
+                               http_headers=json.dumps(http_headers) if http_headers else None,
                                is_m3u8=is_m3u8, resolution=resolution,
                                canonical_url=canonical_url)
     db.add(scraped)
@@ -207,8 +209,8 @@ async def scrape_video(data: ScrapeIn, db: AsyncSession = Depends(get_db),
     await db.refresh(scraped)
 
     return {"message": "视频信息抓取成功",
-            "scraped_info": {"source_url": url, "title": title, "description": "",
-                             "video_url": video_url, "cover_url": cover_url, "tags": "",
+            "scraped_info": {"source_url": url, "title": title,
+                             "video_url": video_url, "cover_url": cover_url,
                              "resolution": resolution},
             "scraped_id": scraped.id}
 
@@ -249,11 +251,6 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
             valid_urls.append(u)
         else:
             invalid_details.append({"url": u[:200], "reason": reason})
-    if any(not _is_91pn_url(url) for url in valid_urls):
-        try:
-            _require_scraper_egress_proxy()
-        except ScraperEgressPolicyError as e:
-            raise HTTPException(503, str(e)) from e
     candidate_canonicals = [canonical_by_url[url] for url in valid_urls]
     existing_canonicals = set((await db.execute(
         select(ScrapedVideoInfo.canonical_url).where(
@@ -281,22 +278,13 @@ async def scrape_videos_batch(data: BatchScrapeIn, db: AsyncSession = Depends(ge
     async def scrape_one(url: str):
         async with sem:
             try:
-                if not _is_91pn_url(url):
-                    _require_scraper_egress_proxy()
-                if _is_91pn_url(url):
-                    title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                        None, _extract_91pn, url)
-                elif _is_hsex_url(url):
-                    title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                        None, _extract_hsex, url)
-                else:
-                    title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = await loop.run_in_executor(
-                        None, _ydlp_extract, url, SCRAPE_FORMAT, SCRAPE_EXTRACTOR_ARGS)
-                media_ok, media_reason = await _validate_public_http_url(video_url)
-                if not media_ok:
-                    return None, f"抓取到的视频地址不安全: {media_reason}"
-                return ScrapedVideoInfo(source_url=url, title=title, description="",
-                                        video_url=video_url, cover_url=cover_url, duration=duration, tags="",
+                title, cover_url, duration, video_url, http_headers, is_m3u8, resolution = \
+                    await loop.run_in_executor(None, _extract_source_with_retry, url)
+                video_url, cover_url, media_error = await _sanitize_extracted_urls(video_url, cover_url)
+                if media_error:
+                    return None, media_error
+                return ScrapedVideoInfo(source_url=url, title=title,
+                                        video_url=video_url, cover_url=cover_url, duration=duration,
                                         http_headers=json.dumps(http_headers) if http_headers else None,
                                         is_m3u8=is_m3u8, resolution=resolution,
                                         canonical_url=canonical_by_url[url]), None
@@ -356,8 +344,8 @@ async def get_scraped_videos(
     items, total, pages = await paginate(db, q.order_by(ScrapedVideoInfo.scraped_at.desc()), page, per_page)
     return {"scraped_videos": [{
         "id": v.id, "source_url": v.source_url, "title": v.title,
-        "description": v.description, "cover_url": v.cover_url,
-        "video_url": v.video_url, "tags": v.tags,
+        "cover_url": v.cover_url,
+        "video_url": v.video_url,
         "scraped_at": v.scraped_at.isoformat() if v.scraped_at else None,
         "status": v.status, "download_status": v.download_status,
         "download_progress": v.download_progress, "local_filename": v.local_filename,
@@ -387,26 +375,47 @@ async def get_scrape_attempts(scraped_id: int, db: AsyncSession = Depends(get_db
 
 class ImportIn(BaseModel):
     title: Optional[str] = None
-    description: Optional[str] = None
 
 
 class ScrapedUpdate(BaseModel):
     title: Optional[str] = None
-    description: Optional[str] = None
 
 
 # ── 下载任务 ──
 
 
+def _kill_proc_group(proc_state: dict | None) -> None:
+    """超时后杀掉仍在运行的 ffmpeg/ffprobe 子进程（start_new_session=True 的进程组）。
+
+    asyncio.wait_for 取消协程并不会终止 executor 线程里的 subprocess，
+    不杀会留下继续写盘的僵尸进程（Linux 上已打开的文件句柄在 unlink 后仍可写）。
+    """
+    pid = (proc_state or {}).get("pid")
+    if not pid:
+        return
+    try:
+        import signal
+        import os
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        logger.warning("scraper_download_killed_process", pid=pid)
+    except (ProcessLookupError, PermissionError, OSError) as e:
+        logger.warning("scraper_download_kill_process_failed", pid=pid, error=str(e))
+
+
 async def _run_download(scraped_id: int, source_url: str):
+    proc_state: dict = {}
     try:
         await asyncio.wait_for(
-            _do_download(scraped_id, source_url),
+            _do_download(scraped_id, source_url, proc_state),
             timeout=settings.SCRAPE_JOB_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
         logger.warning("scraper_download_timeout", scraped_id=scraped_id)
-        # 清理半成品（部分下载的 mp4 / 未完成的 HLS 目录），与失败分支保持一致
+        # 杀掉仍在运行的 ffmpeg/ffprobe 子进程，再清理半成品文件。
+        # 已知限制：executor 线程里的 yt-dlp 本身无法被终止，会继续占用磁盘
+        # 直到网络出错/写完为止（其内部 ffmpeg 合并同理）；彻底解决需把下载
+        # 放到独立子进程运行并在超时时整组 kill。
+        _kill_proc_group(proc_state)
         mp4_path = settings.UPLOAD_FOLDER / f"scraped_{scraped_id}.mp4"
         hls_dir = settings.UPLOAD_FOLDER / "hls" / str(scraped_id)
         if mp4_path.exists():
@@ -428,26 +437,9 @@ async def _run_download(scraped_id: int, source_url: str):
             await db.commit()
 
 
-_DOWNLOAD_RETRIES = 3
-
-
-def _is_non_transient_network_error(err: Exception) -> bool:
-    """硬性网络不可达（非 transient）：不重试，避免无意义重试。
-
-    例如 Errno 101 Network is unreachable / 无法解析主机等，往往是主机无出网/需代理，
-    立即失败并给出可操作提示更清楚。
-    """
-    msg = str(err).lower()
-    if "network is unreachable" in msg or "nodename nor servname" in msg \
-            or "name or service not known" in msg or "temporary failure in name resolution" in msg:
-        return True
-    # yt-dlp 包裹的 DownloadError 需要看内部原因
-    cause = getattr(err, "msg", None) or str(getattr(err, "cause", ""))
-    blob = f"{msg} {cause}".lower()
-    if "network is unreachable" in blob or "nodename nor servname" in blob \
-            or "name or service not known" in blob or "temporary failure in name resolution" in blob:
-        return True
-    return False
+# 外层重试次数：网络/分片级失败由 yt-dlp 内部 retries 处理；
+# 外层只兜底格式选择/合并等失败，且每次重试会从头下载整个文件，次数不宜多
+_DOWNLOAD_RETRIES = 2
 
 
 def _download_ytdlp(download_url: str, mp4_path: Path, ydl_opts: dict,
@@ -487,7 +479,7 @@ def _download_ytdlp(download_url: str, mp4_path: Path, ydl_opts: dict,
 
 
 
-async def _do_download(scraped_id: int, source_url: str):
+async def _do_download(scraped_id: int, source_url: str, proc_state: dict | None = None):
     from app.database import AsyncSessionLocal
     from app.models import ScrapeAttempt
 
@@ -514,6 +506,12 @@ async def _do_download(scraped_id: int, source_url: str):
             logger.info("scraper_download_skipped_stale_job", scraped_id=scraped_id)
             return
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        stored_http_headers = {}
+        if scraped.http_headers:
+            try:
+                stored_http_headers = json.loads(scraped.http_headers)
+            except Exception:
+                pass
         attempt = ScrapeAttempt(
             scraped_id=scraped_id,
             phase="download",
@@ -531,22 +529,19 @@ async def _do_download(scraped_id: int, source_url: str):
 
     reservation_token = None
     try:
-        _require_scraper_egress_proxy()
         loop = asyncio.get_running_loop()
         download_url = source_url
-        if _is_91pn_url(source_url):
-            _, _, _, download_url, _, _, _ = await loop.run_in_executor(
-                None, lambda: _extract_91pn(source_url))
+        if _is_91pn_url(source_url) or _is_hsex_url(source_url):
+            # 这两个站点的媒体地址有效期短，下载时重新提取；
+            # 通用站点由 yt-dlp 在 download 内部自行重新解析，无需预提取
+            _, _, _, download_url, fresh_headers, _, _ = await loop.run_in_executor(
+                None, _extract_source, source_url)
             media_ok, media_reason = await _validate_public_http_url(download_url)
             if not media_ok:
                 raise RuntimeError(f"抓取到的视频地址不安全: {media_reason}")
-        elif _is_hsex_url(source_url):
-            _, _, _, download_url, _, _, _ = await loop.run_in_executor(
-                None, lambda: _extract_hsex(source_url))
-            media_ok, media_reason = await _validate_public_http_url(download_url)
-            if not media_ok:
-                raise RuntimeError(f"抓取到的视频地址不安全: {media_reason}")
-        progress_state = {"val": 0}
+            if fresh_headers:
+                stored_http_headers = fresh_headers
+        progress_state = {"val": 0, "last_db_write": 0.0}
         downloaded_by_format = {}
         max_download_size = settings.MAX_SCRAPE_DOWNLOAD_SIZE
         reservation_token = await asyncio.to_thread(
@@ -559,9 +554,30 @@ async def _do_download(scraped_id: int, source_url: str):
             )
             await db.commit()
 
+        host_checked = {"done": False}
+
         def progress_hook(d):
             if d["status"] == "downloading":
                 info = d.get("info_dict") or {}
+                # 每任务一次：校验 yt-dlp 实际连接的媒体主机为公网地址，
+                # 非公网仅告警留痕（yt-dlp 不支持自定义 resolver，无法事前拦截，
+                # 彻底防护需强制走带 egress 策略的代理）
+                if not host_checked["done"]:
+                    host_checked["done"] = True
+                    try:
+                        media_url = info.get("url") or ""
+                        if media_url:
+                            from urllib.parse import urlparse
+                            host = urlparse(media_url).hostname
+                            if host and not _sync_host_is_public(host):
+                                logger.error(
+                                    "scraper_download_non_public_media_host",
+                                    scraped_id=scraped_id, host=host,
+                                    hint="媒体主机解析到内网/保留 IP；若为误报请检查 DNS 或配置 SCRAPER_EGRESS_PROXY",
+                                )
+                    except Exception as e:
+                        logger.warning("scraper_download_host_check_failed",
+                                       scraped_id=scraped_id, error=str(e))
                 format_key = str(
                     info.get("format_id") or d.get("filename") or "download"
                 )
@@ -575,22 +591,32 @@ async def _do_download(scraped_id: int, source_url: str):
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 if total > 0:
                     pct = min(int(done / total * 75), 75)
-                    if pct > progress_state["val"]:
+                    # 节流：≥3s 且进度递增才写库，避免每秒一次的 DB 往返
+                    now_mono = time.monotonic()
+                    if (pct > progress_state["val"]
+                            and now_mono - progress_state["last_db_write"] >= 3):
                         progress_state["val"] = pct
+                        progress_state["last_db_write"] = now_mono
                         asyncio.run_coroutine_threadsafe(set_state(pct), loop)
 
         ydl_opts = {
             "quiet": True, "no_warnings": True, "noplaylist": True,
             "outtmpl": str(mp4_path),
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "format": SCRAPE_FORMAT,
             "merge_output_format": "mp4",
             "max_filesize": max_download_size,
             "concurrent_fragment_downloads": 1,
             "socket_timeout": 30,
             "progress_hooks": [progress_hook],
         }
-        # 显式传 proxy（未配置 -> "" -> yt-dlp __noproxy__ 直连，覆盖 env 代理回退）
-        ydl_opts["proxy"] = _yt_dlp_proxy()
+        # 注入抓取阶段存储的 http_headers（Referer/Origin/User-Agent），
+        # CDN 通常校验 Origin，不传会导致分片请求被拒绝
+        if stored_http_headers:
+            ydl_opts["http_headers"] = stored_http_headers
+        # 配置了显式出站代理时才覆盖；未配置则不设该键，让 yt-dlp 读取系统环境变量
+        _proxy = _yt_dlp_proxy()
+        if _proxy:
+            ydl_opts["proxy"] = _proxy
         if settings.YT_COOKIES_FILE:
             ydl_opts["cookiefile"] = settings.YT_COOKIES_FILE
 
@@ -603,7 +629,7 @@ async def _do_download(scraped_id: int, source_url: str):
 
         hls_dir.mkdir(parents=True, exist_ok=True)
         from app.tasks import build_hls
-        if not await build_hls(str(mp4_path), hls_dir):
+        if not await build_hls(str(mp4_path), hls_dir, proc_state=proc_state):
             raise RuntimeError("ffmpeg 切片失败")
         await set_state(95)
 
@@ -677,10 +703,6 @@ async def _do_download(scraped_id: int, source_url: str):
 
 @router.post("/scraped/{scraped_id}/download")
 async def start_download(scraped_id: int, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    try:
-        _require_scraper_egress_proxy()
-    except RuntimeError as e:
-        raise HTTPException(503, str(e)) from e
     # SELECT FOR UPDATE 防止并发重复启动
     scraped = (await db.execute(
         select(ScrapedVideoInfo).where(ScrapedVideoInfo.id == scraped_id).with_for_update()
@@ -780,15 +802,13 @@ async def import_scraped_video(scraped_id: int, response: Response,
 
     video = Video(
         title=data.title or scraped.title or "Untitled",
-        description=data.description if data.description is not None else (scraped.description or ""),
-        tags=scraped.tags or "", page_url=scraped.source_url,
+        description="", tags="", page_url=scraped.source_url,
         cover_image=cover_value, duration=duration,
         hls_ready=False,
         user_id=admin.id, author_rel=admin, status="approved",
         filename=scraped.local_filename,
         file_size=mp4_path.stat().st_size if mp4_path.exists() else 0,
         width=width, height=height,
-        source_url=None,
     )
     db.add(video)
     await db.flush()
@@ -810,10 +830,8 @@ async def update_scraped(scraped_id: int, data: ScrapedUpdate,
         raise HTTPException(404)
     if data.title is not None:
         scraped.title = data.title.strip()
-    if data.description is not None:
-        scraped.description = data.description
     await db.commit()
-    return {"message": "Updated", "title": scraped.title, "description": scraped.description}
+    return {"message": "Updated", "title": scraped.title}
 
 
 def _remove_scraped_files(scraped: ScrapedVideoInfo) -> None:
@@ -855,10 +873,6 @@ class BatchIds(BaseModel):
 
 @router.post("/scraped/batch-download")
 async def batch_download_scraped(data: BatchIds, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
-    try:
-        _require_scraper_egress_proxy()
-    except RuntimeError as e:
-        raise HTTPException(503, str(e)) from e
     items = (await db.execute(select(ScrapedVideoInfo).where(
         ScrapedVideoInfo.id.in_(data.video_ids),
         ScrapedVideoInfo.download_status.in_(["none", "failed"]))
@@ -916,36 +930,34 @@ async def batch_delete_scraped(data: BatchIds, db: AsyncSession = Depends(get_db
 @router.get("/proxy")
 async def proxy_m3u8(url: str, _: User = Depends(require_admin)):
     import urllib.parse
-    ok, reason = await _validate_public_http_url(url)
-    if not ok:
-        raise HTTPException(400, reason)
-    proxy = settings.YT_PROXY
     try:
-        async with _get_session().get(url, headers={"Referer": url},
-                                   proxy=proxy, ssl=False, max_redirects=5,
-                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
-                content_type = r.headers.get("Content-Type", "application/octet-stream")
-                body = await r.content.read(5 * 1024 * 1024 + 1)
-                if len(body) > 5 * 1024 * 1024:
-                    raise HTTPException(502, "资源过大，超出代理上限")
-
-        if "mpegurl" in content_type or url.endswith(".m3u8"):
-            text = body.decode("utf-8", errors="replace")
-            base = url.rsplit("/", 1)[0] + "/"
-            lines = []
-            for line in text.splitlines():
-                if line and not line.startswith("#"):
-                    abs_url = line if line.startswith("http") else base + line
-                    line = f"/api/admin/proxy?url={urllib.parse.quote(abs_url, safe='')}"
-                lines.append(line)
-            body = "\n".join(lines).encode()
-            content_type = "application/vnd.apple.mpegurl"
-
-        return Response(content=body, media_type=content_type,
-                        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"})
+        body, content_type, final_url = await _fetch_public_bytes(
+            url,
+            max_bytes=5 * 1024 * 1024,
+            max_redirects=5,
+            timeout_seconds=15,
+            headers={"Referer": url},
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except Exception as e:
         logger.warning("admin_proxy_failed", url=url[:120], error=str(e))
         raise HTTPException(502, f"代理请求失败: {e}")
+
+    if "mpegurl" in content_type or url.endswith(".m3u8"):
+        text = body.decode("utf-8", errors="replace")
+        base = final_url.rsplit("/", 1)[0] + "/"
+        lines = []
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                abs_url = line if line.startswith("http") else base + line
+                line = f"/api/admin/proxy?url={urllib.parse.quote(abs_url, safe='')}"
+            lines.append(line)
+        body = "\n".join(lines).encode()
+        content_type = "application/vnd.apple.mpegurl"
+
+    return Response(content=body, media_type=content_type,
+                    headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"})
 
 
 @router.get("/scraped/{scraped_id}/hls/{filename}")
